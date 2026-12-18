@@ -35,6 +35,7 @@ file transfer to a PC (MTP) and USB networking.
 | `tools/callaudio/` | Builds the voice call profiles from the device's own ACDB |
 | `tools/mkrel.sh` | Makes a clean tester root filesystem from a running system |
 | `tools/flash-release.sh` | Flashes a tester release with fastboot |
+| `tools/sparse-split.py` | Splits a sparse image into parts under a size limit (for 2 GB upload limits) |
 
 ### Main pieces in `overlay/`
 
