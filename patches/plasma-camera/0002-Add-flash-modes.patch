@@ -1,0 +1,379 @@
+From 316c5c9aaf076800dd952d797ab77f042bcb9f7c Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:58:11 +0530
+Subject: [PATCH 2/3] Add flash modes
+
+A button in the header cycles the flash between off, on, auto and torch
+when the camera has a flash LED next to it. For a photo the flash is
+fired before the frames are taken, so exposure can settle under the
+light. Auto fires when the analogue gain shows a dark scene.
+---
+ src/camerasettings.kcfg                       |   3 +
+ .../ui/camera/CameraExtraControls.qml         |  19 +++
+ src/contents/ui/camera/CameraPage.qml         |   7 +
+ src/contents/ui/main.qml                      |   1 +
+ src/plasmacamera.cpp                          | 120 ++++++++++++++++++
+ src/plasmacamera.h                            |  25 ++++
+ src/plasmacamera/worker.cpp                   |   4 +
+ src/plasmacamera/worker.h                     |   8 ++
+ 8 files changed, 187 insertions(+)
+
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index 9677028..7d10833 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -28,6 +28,9 @@
+         <entry key="filenamePattern" type="int">
+             <default>0</default> <!-- PlasmaCameraManager::FilenameNumericSequential -->
+         </entry>
++        <entry key="flashMode" type="int">
++            <default>0</default> <!-- PlasmaCamera::FlashOff -->
++        </entry>
+         <entry key="outputPath" type="int">
+             <default>0</default> <!-- PlasmaCameraManager::outputPathDefault -->
+         </entry>
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 697e782..412afc0 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -16,6 +16,10 @@ Rectangle {
+     required property bool audioRecordingEnabled
+     required property bool audioRecordingEnabledShown
+     required property bool exposureValueEnabled
++    property bool flashAvailable: false
++    property int flashMode: 0
++
++    signal flashModeRequested(mode: int)
+ 
+     signal audioEnabledChangeRequested(enabled: bool)
+     signal exposureValueRequested(value: real)
+@@ -56,6 +60,21 @@ Rectangle {
+                 QQC2.ToolTip.text: text
+             }
+ 
++            QQC2.ToolButton {
++                id: flashButton
++                readonly property var icons: ['flashlight-off', 'flashlight-on', 'flashlight-on', 'flashlight-on']
++                readonly property var labels: [i18n("Flash off"), i18n("Flash on"), i18n("Auto flash"), i18n("Torch")]
++                icon.name: icons[root.flashMode]
++                icon.color: 'white'
++                text: labels[root.flashMode]
++                display: root.flashMode === 2 || root.flashMode === 3 ? QQC2.ToolButton.TextBesideIcon : QQC2.ToolButton.IconOnly
++                visible: root.flashAvailable
++                onClicked: root.flashModeRequested((root.flashMode + 1) % 4)
++
++                QQC2.ToolTip.visible: down
++                QQC2.ToolTip.text: text
++            }
++
+             QQC2.ToolButton {
+                 id: exposureControlsButton
+                 icon.name: 'lighttable' // TODO: find better icon
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 311d6c0..e5f518f 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -121,6 +121,13 @@ Kirigami.Page {
+             audioRecordingEnabled: root.captureSession.audioRecordingEnabled
+             audioRecordingEnabledShown: root.captureMode === CameraPage.CaptureMode.Video && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             exposureValueEnabled: root.camera.exposureValueAvailable
++            flashAvailable: root.camera.flashAvailable
++            flashMode: root.camera.flashMode
++
++            onFlashModeRequested: (mode) => {
++                root.camera.flashMode = mode;
++                CameraSettings.flashMode = mode;
++            }
+ 
+             onExposureValueRequested: (value) => root.camera.exposureValue = value;
+             onAudioEnabledChangeRequested: (enabled) => root.captureSession.audioRecordingEnabled = enabled;
+diff --git a/src/contents/ui/main.qml b/src/contents/ui/main.qml
+index 2b29017..0442152 100644
+--- a/src/contents/ui/main.qml
++++ b/src/contents/ui/main.qml
+@@ -32,6 +32,7 @@ Kirigami.ApplicationWindow {
+ 
+     PlasmaCamera {
+         id: mainCamera
++        flashMode: CameraSettings.flashMode
+ 
+         Component.onCompleted: {
+             // Restore selected camera from settings
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index c51dc0e..622ae1d 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -8,9 +8,19 @@
+ #include <plasmacameramanager.h>
+ 
+ #include "plasmacamera.h"
++#include <QTimer>
++#include <QFile>
++#include <QDir>
+ 
+ #include <algorithm>
+ 
++// Analogue gain above which the scene counts as dark for the auto flash
++static constexpr float kFlashAutoGain = 6.0f;
++// Time for exposure to settle under the flash before the frames are taken
++static constexpr int kPreFlashMs = 900;
++static constexpr int kFlashTimeoutUs = 1280000;
++static constexpr int kFlashCurrentUa = 1000000;
++
+ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+ {
+     // Initialize camera manager
+@@ -59,6 +69,11 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+     connect(m_cameraWorker, &Worker::stillCaptureFrames, this, &PlasmaCamera::stillCaptureFrames);
+     connect(m_cameraWorker, &Worker::stillCaptureFrames, this, [this]() {
+         // Finished taking image
++        if (m_flashFiring) {
++            m_flashFiring = false;
++            setLed(false, false);
++            updateTorch();
++        }
+         setBusy(false);
+     });
+ 
+@@ -79,6 +94,8 @@ PlasmaCamera::~PlasmaCamera()
+ 
+     // optional
+     stopCamera();
++    m_flashFiring = false;
++    setLed(false, false);
+ 
+     // set the thread to quit then wait for it to finish
+     // shutdown in worker will emit finished() which is connected to quit() in the thread
+@@ -184,11 +201,100 @@ bool PlasmaCamera::captureImage()
+     }
+ 
+     setBusy(true);
++
++    const bool dark = m_cameraWorker->lastAnalogueGain() >= kFlashAutoGain;
++    if (m_flashAvailable && (m_flashMode == FlashOn || (m_flashMode == FlashAuto && dark))) {
++        // Light the scene first so exposure settles before the frames are taken
++        m_flashFiring = true;
++        setLed(true, true);
++        QTimer::singleShot(kPreFlashMs, m_cameraWorker, [this]() {
++            QMetaObject::invokeMethod(m_cameraWorker, "capture", Qt::QueuedConnection);
++        });
++        return true;
++    }
++
+     QMetaObject::invokeMethod(m_cameraWorker, "capture", Qt::QueuedConnection);
+ 
+     return true;
+ }
+ 
++bool PlasmaCamera::flashAvailable() const
++{
++    return m_flashAvailable;
++}
++
++int PlasmaCamera::flashMode() const
++{
++    return m_flashMode;
++}
++
++void PlasmaCamera::setFlashMode(int mode)
++{
++    mode = std::clamp(mode, static_cast<int>(FlashOff), static_cast<int>(FlashTorch));
++    if (mode == m_flashMode) {
++        return;
++    }
++    m_flashMode = mode;
++    updateTorch();
++    Q_EMIT flashModeChanged();
++}
++
++void PlasmaCamera::findFlashLed()
++{
++    m_ledPath.clear();
++    const QDir leds(QStringLiteral("/sys/class/leds"));
++    const QStringList names = leds.entryList({QStringLiteral("*:flash"), QStringLiteral("*:torch")}, QDir::Dirs | QDir::System);
++    if (!names.isEmpty()) {
++        m_ledPath = leds.filePath(names.first());
++    }
++}
++
++static bool writeSysfs(const QString &path, const QByteArray &value)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::WriteOnly)) {
++        return false;
++    }
++    return file.write(value) == value.size();
++}
++
++void PlasmaCamera::setLed(bool on, bool strobe)
++{
++    if (m_ledPath.isEmpty()) {
++        return;
++    }
++
++    const QString dir = m_ledPath + QLatin1Char('/');
++    if (on && strobe) {
++        // Use the brighter flash current when the strobe is accessible,
++        // the hardware timeout turns it off even if we never do
++        if (writeSysfs(dir + QStringLiteral("flash_timeout"), QByteArray::number(kFlashTimeoutUs))
++            && writeSysfs(dir + QStringLiteral("flash_brightness"), QByteArray::number(kFlashCurrentUa))
++            && writeSysfs(dir + QStringLiteral("flash_strobe"), "1")) {
++            return;
++        }
++    }
++
++    if (!on) {
++        writeSysfs(dir + QStringLiteral("flash_strobe"), "0");
++    }
++
++    QFile max(dir + QStringLiteral("max_brightness"));
++    QByteArray level = "0";
++    if (on && max.open(QIODevice::ReadOnly)) {
++        level = max.readAll().trimmed();
++    }
++    writeSysfs(dir + QStringLiteral("brightness"), level);
++}
++
++void PlasmaCamera::updateTorch()
++{
++    if (m_flashFiring) {
++        return;
++    }
++    setLed(m_flashAvailable && m_active && m_flashMode == FlashTorch, false);
++}
++
+ QSize PlasmaCamera::afWindow() const
+ {
+     return m_settings.getAfWindow();
+@@ -269,6 +375,7 @@ void PlasmaCamera::setActive(const bool active)
+         return;
+     }
+     m_active = active;
++    updateTorch();
+ 
+     if (active) {
+         // If we are currently not in Ready, then wait until we setState to Ready to start the camera.
+@@ -675,5 +782,18 @@ bool PlasmaCamera::acquire()
+     m_mirrorOutput = location.value_or(libcamera::properties::CameraLocationExternal) == libcamera::properties::CameraLocationFront;
+ #endif
+ 
++    // The flash LED sits next to the back camera
++    findFlashLed();
++#if LIBCAMERA_VERSION_MAJOR > 0 || (LIBCAMERA_VERSION_MAJOR == 0 && LIBCAMERA_VERSION_MINOR >= 8)
++    const bool flash = !m_ledPath.isEmpty() && location == libcamera::properties::LocationBack;
++#else
++    const bool flash = !m_ledPath.isEmpty() && location == libcamera::properties::CameraLocationBack;
++#endif
++    if (flash != m_flashAvailable) {
++        m_flashAvailable = flash;
++        Q_EMIT flashAvailableChanged();
++    }
++    updateTorch();
++
+     return true;
+ }
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 5e64f95..7bb1d87 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -62,6 +62,8 @@ class PlasmaCamera : public QObject
+     // Q_PROPERTY(int iso READ iso WRITE setIso RESET resetIso NOTIFY settingsChanged)
+     // Q_PROPERTY(int exposureTime READ exposureTime WRITE setExposureTime RESET resetExposureTime NOTIFY settingsChanged)
+     Q_PROPERTY(bool exposureValueAvailable READ exposureValueAvailable NOTIFY settingsChanged)
++    Q_PROPERTY(bool flashAvailable READ flashAvailable NOTIFY flashAvailableChanged)
++    Q_PROPERTY(int flashMode READ flashMode WRITE setFlashMode NOTIFY flashModeChanged)
+     Q_PROPERTY(float exposureValue READ exposureValue WRITE setExposureValue RESET resetExposureValue NOTIFY settingsChanged)
+ 
+     // White balance
+@@ -112,6 +114,18 @@ public:
+      */
+     Q_INVOKABLE bool canFocus() const;
+ 
++    enum FlashMode {
++        FlashOff = 0,
++        FlashOn,
++        FlashAuto,
++        FlashTorch,
++    };
++    Q_ENUM(FlashMode)
++
++    bool flashAvailable() const;
++    int flashMode() const;
++    void setFlashMode(int mode);
++
+     /*!
+      * Focuses on a point of the viewfinder, given in coordinates normalized
+      * to the displayed frame (after rotation and mirroring).
+@@ -177,6 +191,8 @@ public:
+     bool mirrorOutput() const;
+ 
+ Q_SIGNALS:
++    void flashAvailableChanged();
++    void flashModeChanged();
+     void errorChanged();
+     void errorOccurred(const QString &errorString);
+     void cameraDeviceListChanged();
+@@ -292,6 +308,15 @@ private:
+     // Whether the camera output should be mirrored
+     bool m_mirrorOutput = false;
+ 
++    // Flash LED next to the back camera
++    void findFlashLed();
++    void setLed(bool on, bool strobe);
++    void updateTorch();
++    QString m_ledPath;
++    bool m_flashAvailable = false;
++    bool m_flashFiring = false;
++    int m_flashMode = FlashOff;
++
+     Settings m_settings;
+ 
+     // Whether the camera has been requested to be active (see state for the actual camera state).
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 9914822..e0ac839 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -236,6 +236,10 @@ void Worker::processRequestData()
+         return;
+     }
+ 
++    if (const auto gain = request->metadata().get(libcamera::controls::AnalogueGain)) {
++        m_lastAnalogueGain.store(*gain);
++    }
++
+     libcamera::FrameBuffer *buffer = request->buffers().at(m_stream);
+     Image *image = m_mappedBuffers[buffer].get();
+ 
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index f2e92c7..c8ca514 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -12,6 +12,7 @@
+ #include <QMetaType>
+ #include <QCameraFormat>
+ 
++#include <atomic>
+ #include <memory>
+ #include <libcamera/libcamera.h>
+ #include <libcamera/framebuffer.h>
+@@ -29,6 +30,12 @@ class Worker : public QObject
+ 	Q_OBJECT
+ 
+ public:
++    // Analogue gain of the last frame, readable from any thread
++    float lastAnalogueGain() const
++    {
++        return m_lastAnalogueGain.load();
++    }
++
+ 	explicit Worker();
+ 	~Worker() override;
+ 
+@@ -137,6 +144,7 @@ private:
+ 
+     QSize m_size;
+     QImage m_image;
++    std::atomic<float> m_lastAnalogueGain{1.0f};
+     Converter m_converter;
+     libcamera::PixelFormat m_format;
+ 

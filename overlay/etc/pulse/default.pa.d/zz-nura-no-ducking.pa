@@ -1,0 +1,5 @@
+# Do not duck music while event sounds play (volume key feedback
+# would dip the music until the OSD closes)
+.nofail
+unload-module module-role-ducking
+.fail

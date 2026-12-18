@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+description="Keep the system log of the last few boots on disk"
+
+D=/var/log/boots
+command=/usr/sbin/logread
+command_args="-F"
+output_log=$D/current.log
+error_log=$D/current.log
+command_background=yes
+pidfile=/run/ruan-log.pid
+
+depend() {
+	after logbookd localmount
+	need logbookd
+}
+
+start_pre() {
+	mkdir -p $D
+	# report the wakeup IRQ after every resume
+	echo 1 > /sys/power/pm_debug_messages 2>/dev/null
+	# rotate: keep the five previous boots
+	i=4
+	while [ $i -ge 1 ]; do
+		[ -f $D/boot-$i.log ] && mv $D/boot-$i.log $D/boot-$((i + 1)).log
+		i=$((i - 1))
+	done
+	[ -f $D/current.log ] && mv $D/current.log $D/boot-1.log
+	return 0
+}

@@ -1,0 +1,64 @@
+From eee60be9413b01899d570b4fd559ca8db13765ca Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:58:11 +0530
+Subject: [PATCH 11/12] libipa: agc_mean_luminance: bound the exposure target
+ and follow large changes faster
+
+In a very dark scene the estimated gain becomes huge and the filtered
+exposure value grows without limit, so when the scene gets light again,
+for example when a flash fires, it takes many frames to come back.
+Clamp the target to what the sensor can deliver, with some room for
+digital gain, and use a faster filter when the target is far away.
+---
+ src/ipa/libipa/agc_mean_luminance.cpp | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index cdfca47..57143ff 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -652,6 +652,14 @@ utils::Duration AgcMeanLuminance::filterExposure(utils::Duration exposureValue)
+ 	    filteredExposure_ > 0.8 * exposureValue)
+ 		speed = sqrt(speed);
+ 
++	/*
++	 * Follow large scene changes, such as a flash or a light being
++	 * switched on, quickly rather than over many frames.
++	 */
++	if (filteredExposure_ > 1.5 * exposureValue ||
++	    filteredExposure_ < exposureValue / 1.5)
++		speed = std::max(speed, 0.6);
++
+ 	filteredExposure_ = speed * exposureValue +
+ 			    filteredExposure_ * (1.0 - speed);
+ 
+@@ -706,6 +714,9 @@ utils::Duration AgcMeanLuminance::filterExposure(utils::Duration exposureValue)
+  * \return Tuple of exposure time, analogue gain, quantization gain and digital
+  * gain
+  */
++/* Digital gain allowed on top of the sensor limits when clamping the target */
++static constexpr double kMaxDigitalHeadroom = 4.0;
++
+ AgcMeanLuminance::Result
+ AgcMeanLuminance::calculateNewEv(const Params &params)
+ {
+@@ -741,6 +752,19 @@ AgcMeanLuminance::calculateNewEv(const Params &params)
+ 
+ 	utils::Duration newExposureValue = params.effectiveExposureValue * gain;
+ 
++	/*
++	 * Keep the target within what the sensor can deliver, with some room
++	 * for digital gain. In a very dark scene the estimated gain is huge,
++	 * and an unbounded target would make the filter take a long time to
++	 * come back once the scene gets light again.
++	 */
++	const utils::Duration maxExposureValue = exposureModeHelper.maxExposureTime() *
++						 exposureModeHelper.maxGain() * kMaxDigitalHeadroom;
++	const utils::Duration minExposureValue = exposureModeHelper.minExposureTime() *
++						 exposureModeHelper.minGain();
++	if (maxExposureValue > minExposureValue)
++		newExposureValue = std::clamp(newExposureValue, minExposureValue, maxExposureValue);
++
+ 	/*
+ 	 * We filter the exposure value to make sure changes are not too jarring
+ 	 * from frame to frame.

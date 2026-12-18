@@ -1,0 +1,7 @@
+#!/bin/sh
+# Modem bring-up; touch /etc/ruan-no-modem to turn it off.
+[ -e /etc/ruan-no-modem ] && exit 0
+/usr/libexec/ruan-modem >/var/log/ruan-modem.log 2>&1 &
+# first boot: mobile data connection with the APN for the SIM
+/usr/libexec/nura-apn-auto >/dev/null 2>&1 &
+exit 0

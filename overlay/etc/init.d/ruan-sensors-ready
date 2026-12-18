@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+
+description="Wait until iio-sensor-proxy has found the accelerometer"
+
+# iio-sensor-proxy (SSC) drops a ClaimAccelerometer that arrives before the
+# sensor is discovered: the client is counted but the sensor is never
+# enabled. KWin claims as soon as the proxy appears, so start the session
+# only once the accelerometer is there.
+
+depend() {
+	need iio-sensor-proxy
+	before tinydm display-manager
+}
+
+start() {
+	ebegin "Waiting for the accelerometer"
+	echo "start, up $(cut -d" " -f1 /proc/uptime)" > /run/ruan-sensors-ready.start
+	i=0
+	while [ $i -lt 30 ]; do
+		busctl --system --timeout=1 get-property net.hadess.SensorProxy /net/hadess/SensorProxy \
+			net.hadess.SensorProxy HasAccelerometer 2>/dev/null | grep -q true && break
+		sleep 0.5
+		i=$((i+1))
+	done
+	echo "$i polls, up $(cut -d" " -f1 /proc/uptime)" > /run/ruan-sensors-ready
+	# discovery sets the property a moment before the driver is ready
+	sleep 1
+	eend 0
+}

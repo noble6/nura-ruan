@@ -1,0 +1,4 @@
+#!/bin/sh
+r=/sys/class/rtc/rtc0/since_epoch
+[ -r $r ] && [ $(date +%s) -gt 1700000000 ] && echo $(( $(date +%s) - $(cat $r) )) > /var/lib/ruan-rtc-offset
+exit 0

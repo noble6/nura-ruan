@@ -1,0 +1,6 @@
+#!/bin/sh
+# The PMIC RTC is read-only, so keep wall time as an offset from it
+f=/var/lib/ruan-rtc-offset
+r=/sys/class/rtc/rtc0/since_epoch
+[ -r $f ] && [ -r $r ] && date -u -s @$(( $(cat $r) + $(cat $f) )) >/dev/null
+exit 0

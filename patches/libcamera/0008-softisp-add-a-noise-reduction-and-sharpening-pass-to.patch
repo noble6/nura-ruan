@@ -1,0 +1,476 @@
+From 091c790848a5323d24ca3a436154d24256a94a4b Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:15:55 +0530
+Subject: [PATCH 08/12] softisp: add a noise reduction and sharpening pass to
+ the GPU debayer
+
+Render the debayered image to an intermediate texture and run a second
+pass over it: a 3x3 bilateral filter on the full colour, chroma taken
+from reduced mipmap levels where their luma matches, and an unsharp
+mask with coring. The strengths come from new Adjust tuning parameters
+(denoise, denoiseMax, sharpen) and scale with the analogue and digital
+gain. Contrast and saturation defaults can be set from the tuning file
+as well. Without tuning the pass is skipped.
+---
+ .../internal/software_isp/debayer_params.h    |   3 +
+ src/ipa/softisp/algorithms/adjust.cpp         |  38 ++++--
+ src/ipa/softisp/algorithms/adjust.h           |  12 ++
+ src/libcamera/shaders/meson.build             |   2 +
+ src/libcamera/shaders/post.frag               | 111 ++++++++++++++++++
+ src/libcamera/shaders/post.vert               |  14 +++
+ src/libcamera/software_isp/debayer_egl.cpp    | 103 +++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h      |  12 ++
+ 8 files changed, 285 insertions(+), 10 deletions(-)
+ create mode 100644 src/libcamera/shaders/post.frag
+ create mode 100644 src/libcamera/shaders/post.vert
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 300c3f2..809704c 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -26,6 +26,9 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<double> gains = RGB<double>({ 1.0, 1.0, 1.0 });
++	/* Post-processing: noise level in [0, 1] units and unsharp amount */
++	float denoise = 0.0;
++	float sharpen = 0.0;
+ 
+ 	/**
+ 	 * To prevent OpenGL alignment issues, the number of bytes in each row
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 56e2cf0..71ef43a 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,15 +27,21 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	contrast_ = tuningData["contrast"].get<float>().value_or(kDefaultContrast);
++	saturation_ = tuningData["saturation"].get<float>().value_or(kDefaultSaturation);
++	sharpen_ = tuningData["sharpen"].get<float>().value_or(0.0f);
++	denoise_ = tuningData["denoise"].get<float>().value_or(0.0f);
++	denoiseMax_ = tuningData["denoiseMax"].get<float>().value_or(denoise_ * 4.0f);
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, kDefaultGamma);
+ 	context.ctrlMap[&controls::Contrast] =
+-		ControlInfo(0.0f, 2.0f, kDefaultContrast);
++		ControlInfo(0.0f, 2.0f, contrast_);
+ 	if (context.ccmEnabled)
+ 		context.ctrlMap[&controls::Saturation] =
+-			ControlInfo(0.0f, 2.0f, kDefaultSaturation);
++			ControlInfo(0.0f, 2.0f, saturation_);
+ 	return 0;
+ }
+ 
+@@ -100,14 +109,22 @@ void Adjust::prepare(IPAContext &context,
+ 	frameContext.gamma = context.activeState.knobs.gamma;
+ 	frameContext.contrast = context.activeState.knobs.contrast;
+ 
+-	auto &saturation = context.activeState.knobs.saturation;
+-	if (context.ccmEnabled && saturation) {
+-		applySaturation(context.activeState.combinedMatrix, saturation.value());
++	const float saturation = context.activeState.knobs.saturation.value_or(saturation_);
++	if (context.ccmEnabled && saturation != 1.0f) {
++		applySaturation(context.activeState.combinedMatrix, saturation);
+ 		frameContext.saturation = saturation;
+ 	}
+ 
++	/*
++	 * Noise grows roughly with the square root of the analogue gain in the
++	 * shot noise dominated range, scale the filter strength accordingly.
++	 */
++	params->denoise = std::min<float>(denoise_ * std::sqrt(std::max(gain_, 1.0)),
++					  denoiseMax_);
++	params->sharpen = sharpen_;
++
+ 	params->gamma = 1.0 / context.activeState.knobs.gamma;
+-	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
++	const float contrast = context.activeState.knobs.contrast.value_or(contrast_);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
+ }
+ 
+@@ -117,14 +134,17 @@ void Adjust::process([[maybe_unused]] IPAContext &context,
+ 		     [[maybe_unused]] const SwIspStats *stats,
+ 		     ControlList &metadata)
+ {
++	if (frameContext.sensor.gain > 0.0)
++		gain_ = frameContext.sensor.gain;
++
+ 	const auto &gamma = frameContext.gamma;
+ 	metadata.set(controls::Gamma, gamma);
+ 
+ 	const auto &contrast = frameContext.contrast;
+-	metadata.set(controls::Contrast, contrast.value_or(kDefaultContrast));
++	metadata.set(controls::Contrast, contrast.value_or(contrast_));
+ 
+ 	const auto &saturation = frameContext.saturation;
+-	metadata.set(controls::Saturation, saturation.value_or(kDefaultSaturation));
++	metadata.set(controls::Saturation, saturation.value_or(saturation_));
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Adjust, "Adjust")
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index 1acf7cd..12b25ec 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
+@@ -43,6 +43,18 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++
++	/* Defaults from the tuning file, used when the application sets none */
++	float contrast_ = 1.0f;
++	float saturation_ = 1.0f;
++
++	/* Post-processing strength */
++	float sharpen_ = 0.0f;
++	float denoise_ = 0.0f;
++	float denoiseMax_ = 0.0f;
++
++	/* Analogue gain of the last processed frame */
++	double gain_ = 1.0;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9..dbb44b2 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -7,6 +7,8 @@ shader_files = files([
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
+     'identity.vert',
++    'post.frag',
++    'post.vert',
+ ])
+ 
+ # Generate header from shaders
+diff --git a/src/libcamera/shaders/post.frag b/src/libcamera/shaders/post.frag
+new file mode 100644
+index 0000000..a64d9bd
+--- /dev/null
++++ b/src/libcamera/shaders/post.frag
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * post.frag - Noise reduction and sharpening on the debayered image
++ *
++ * The input is the gamma encoded output of the debayer pass. Luma is
++ * smoothed with a 3x3 bilateral filter, chroma with a wider sparse
++ * bilateral filter, and the result is sharpened with an unsharp mask
++ * whose small amplitudes are cored away so that remaining noise is not
++ * amplified.
++ *
++ * The luma weights are symmetric in red and blue so the pass does not
++ * depend on the output channel order.
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D tex_in;
++uniform vec2 texel;
++/* Noise level of the input in [0, 1] units, 0 disables the filter */
++uniform float denoise;
++/* Unsharp mask amount, 0 disables sharpening */
++uniform float sharpen;
++
++const vec3 kLuma = vec3(0.25, 0.5, 0.25);
++
++float luma(vec3 c)
++{
++	return dot(c, kLuma);
++}
++
++vec3 tap(float x, float y)
++{
++	return texture2D(tex_in, textureOut + vec2(x, y) * texel).rgb;
++}
++
++void main(void)
++{
++	vec3 c = tap(0.0, 0.0);
++	float yc = luma(c);
++
++	vec3 n[8];
++	n[0] = tap(-1.0, -1.0);
++	n[1] = tap( 0.0, -1.0);
++	n[2] = tap( 1.0, -1.0);
++	n[3] = tap(-1.0,  0.0);
++	n[4] = tap( 1.0,  0.0);
++	n[5] = tap(-1.0,  1.0);
++	n[6] = tap( 0.0,  1.0);
++	n[7] = tap( 1.0,  1.0);
++
++	/* Gaussian 3x3 blur of luma, used by the unsharp mask */
++	float blur = 4.0 * yc;
++	blur += 2.0 * (luma(n[1]) + luma(n[3]) + luma(n[4]) + luma(n[6]));
++	blur += luma(n[0]) + luma(n[2]) + luma(n[5]) + luma(n[7]);
++	blur /= 16.0;
++
++	vec3 res = c;
++
++	if (denoise > 0.0) {
++		float inv = 1.0 / (2.0 * denoise * denoise);
++
++		/* 3x3 bilateral on the full colour */
++		vec3 sum = c;
++		float wsum = 1.0;
++		for (int i = 0; i < 8; i++) {
++			float d = luma(n[i]) - yc;
++			float w = exp(-d * d * inv);
++			sum += n[i] * w;
++			wsum += w;
++		}
++		res = sum / wsum;
++
++		/*
++		 * Chroma noise at high gain is mostly low frequency. Take the
++		 * chroma from reduced mipmap levels where their luma matches
++		 * the pixel, which keeps colour edges that are also luma
++		 * edges.
++		 */
++		vec3 cc = res - luma(res);
++		float cinv = inv * 0.25;
++		/* Noisier images take chroma from coarser levels (4x to 32x) */
++		float lvl = 2.0 + clamp((denoise - 0.03) * 40.0, 0.0, 2.0);
++		vec3 m2 = texture2D(tex_in, textureOut, lvl).rgb;
++		vec3 m3 = texture2D(tex_in, textureOut, lvl + 1.0).rgb;
++		float d2 = luma(m2) - yc;
++		float d3 = luma(m3) - yc;
++		float w2 = exp(-d2 * d2 * cinv);
++		float w3 = exp(-d3 * d3 * cinv) * 0.75;
++		vec3 csum = cc + (m2 - luma(m2)) * w2 + (m3 - luma(m3)) * w3;
++		float cw = 1.0 + w2 + w3;
++		/* Blend in by noise level so clean images keep their detail */
++		float strength = clamp(denoise * 25.0, 0.0, 1.0);
++		csum = mix(cc * cw, csum, strength);
++		res = luma(res) + csum / cw;
++	}
++
++	if (sharpen > 0.0) {
++		float detail = luma(res) - blur;
++		/* Core away amplitudes at the noise level */
++		float core = denoise * 0.75;
++		detail = sign(detail) * max(abs(detail) - core, 0.0);
++		detail = clamp(detail * sharpen, -0.12, 0.12);
++		res += detail;
++	}
++
++	gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
++}
+diff --git a/src/libcamera/shaders/post.vert b/src/libcamera/shaders/post.vert
+new file mode 100644
+index 0000000..7737b04
+--- /dev/null
++++ b/src/libcamera/shaders/post.vert
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * post.vert - Vertex shader for the post-processing pass
++ */
++
++attribute vec4 vertexIn;
++attribute vec2 textureIn;
++varying vec2 textureOut;
++
++void main(void)
++{
++	gl_Position = vertexIn;
++	textureOut = textureIn;
++}
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 33933b1..1c233cc 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -16,6 +16,7 @@
+ #include <stdlib.h>
+ #include <string>
+ #include <tuple>
++#include <utility>
+ #include <vector>
+ 
+ #include <libcamera/base/utils.h>
+@@ -277,6 +278,77 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	return getShaderVariableLocations();
+ }
+ 
++int DebayerEGL::initPostShaders()
++{
++	std::vector<std::string> shaderEnv;
++	GLuint vertexShaderId;
++	GLuint fragmentShaderId;
++
++	egl_.pushEnv(shaderEnv, "#version 100");
++
++	if (egl_.compileVertexShader(vertexShaderId, post_vert, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile post vertex shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId); });
++
++	if (egl_.compileFragmentShader(fragmentShaderId, post_frag, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile post fragment shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit fShaderGuard([&] { glDeleteShader(fragmentShaderId); });
++
++	if (egl_.linkProgram(postProgramId_, vertexShaderId, fragmentShaderId)) {
++		LOG(Debayer, Error) << "Linking post program fail";
++		return -ENODEV;
++	}
++
++	postAttributeVertex_ = glGetAttribLocation(postProgramId_, "vertexIn");
++	postAttributeTexture_ = glGetAttribLocation(postProgramId_, "textureIn");
++	postUniformTex_ = glGetUniformLocation(postProgramId_, "tex_in");
++	postUniformTexel_ = glGetUniformLocation(postProgramId_, "texel");
++	postUniformDenoise_ = glGetUniformLocation(postProgramId_, "denoise");
++	postUniformSharpen_ = glGetUniformLocation(postProgramId_, "sharpen");
++
++	return 0;
++}
++
++void DebayerEGL::postProcess(eGLImage &eglImageOut, const DebayerParams &params)
++{
++	static const GLfloat vcoordinates[4][2] = {
++		{ -1.0f, -1.0f },
++		{ -1.0f, +1.0f },
++		{ +1.0f, +1.0f },
++		{ +1.0f, -1.0f },
++	};
++	static const GLfloat tcoordinates[4][2] = {
++		{ 0.0f, 0.0f },
++		{ 0.0f, 1.0f },
++		{ 1.0f, 1.0f },
++		{ 1.0f, 0.0f },
++	};
++
++	glUseProgram(postProgramId_);
++	egl_.attachTextureToFBO(eglImageOut);
++	egl_.activateBindTexture(*eglImageMid_);
++
++	glEnableVertexAttribArray(postAttributeVertex_);
++	glVertexAttribPointer(postAttributeVertex_, 2, GL_FLOAT, GL_TRUE,
++			      2 * sizeof(GLfloat), vcoordinates);
++	glEnableVertexAttribArray(postAttributeTexture_);
++	glVertexAttribPointer(postAttributeTexture_, 2, GL_FLOAT, GL_TRUE,
++			      2 * sizeof(GLfloat), tcoordinates);
++
++	glUniform1i(postUniformTex_, eglImageMid_->texture_unit_uniform_id_);
++	glUniform2f(postUniformTexel_, 1.0f / eglImageMid_->width_,
++		    1.0f / eglImageMid_->height_);
++	glUniform1f(postUniformDenoise_, params.denoise);
++	glUniform1f(postUniformSharpen_, params.sharpen);
++
++	glViewport(0, 0, eglImageMid_->width_, eglImageMid_->height_);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++}
++
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+ 			  [[maybe_unused]] bool ccmEnabled,
+@@ -606,13 +678,24 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
++	const bool post = eglImageMid_ && (params.denoise > 0.0f || params.sharpen > 0.0f);
++
++	glUseProgram(programId_);
++	egl_.activateBindTexture(*eglImageIn);
++	egl_.attachTextureToFBO(post ? *eglImageMid_ : *eglImageOut);
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+ 	glViewport(0, 0, width_, height_);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+ 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+ 
++	if (post) {
++		/* The post pass samples reduced levels for chroma denoising */
++		egl_.activateBindTexture(*eglImageMid_);
++		glGenerateMipmap(GL_TEXTURE_2D);
++		postProcess(*eglImageOut, params);
++	}
++
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+ 		LOG(eGL, Error) << "Drawing scene fail " << err;
+@@ -691,6 +774,20 @@ int DebayerEGL::start()
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
++	/*
++	 * The post-processing pass renders from an intermediate texture. It is
++	 * optional: without it the debayer pass writes to the output directly.
++	 */
++	if (!initPostShaders()) {
++		eglImageMid_.emplace(GL_RGBA, outputSize_.width, outputSize_.height,
++				     outputSize_.width * 4, GL_TEXTURE3, 3);
++		egl_.createTexture2D(*eglImageMid_, nullptr, GL_NEAREST);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
++				GL_LINEAR_MIPMAP_LINEAR);
++	} else {
++		LOG(Debayer, Warning) << "Post-processing disabled";
++	}
++
+ 	if (lscEnabled_) {
+ 		constexpr unsigned int gridSize = DebayerParams::kLscGridSize;
+ 		constexpr unsigned int stride = gridSize * DebayerParams::kLscBytesPerCell;
+@@ -714,6 +811,10 @@ void DebayerEGL::stop()
+ 	eglImageLscLookup_.reset();
+ 	lscLutVersion_.reset();
+ 
++	eglImageMid_.reset();
++	if (postProgramId_)
++		glDeleteProgram(std::exchange(postProgramId_, 0));
++
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index cbbc6a4..4b24422 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -71,12 +71,24 @@ private:
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
++	int initPostShaders();
++	void postProcess(eGLImage &eglImageOut, const DebayerParams &params);
+ 
+ 	/* Shader program identifiers */
+ 	GLuint vertexShaderId_ = 0;
+ 	GLuint fragmentShaderId_ = 0;
+ 	GLuint programId_ = 0;
+ 
++	/* Post-processing pass (noise reduction and sharpening) */
++	GLuint postProgramId_ = 0;
++	GLint postAttributeVertex_;
++	GLint postAttributeTexture_;
++	GLint postUniformTex_;
++	GLint postUniformTexel_;
++	GLint postUniformDenoise_;
++	GLint postUniformSharpen_;
++	std::optional<eGLImage> eglImageMid_;
++
+ 	/* Pointer to object representing input texture */
+ 	std::deque<std::pair<SharedFD, std::unique_ptr<eGLImage>>> eglImageInCache_;
+ 	std::deque<std::pair<SharedFD, std::unique_ptr<eGLImage>>> eglImageOutCache_;

@@ -1,0 +1,5 @@
+# libcamera's software ISP allocates its buffers from a DMA heap; let the
+# camera users (group video) open the system heap, as with /dev/video*.
+# Only that one: libcamera prefers "reserved", a small carveout here that
+# runs out after a few frames.
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

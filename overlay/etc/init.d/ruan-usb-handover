@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+
+description="Hand the USB port from the early boot gadget to usb-signaller"
+
+# The initramfs sets up its own gadget (g1: network and a shell over serial)
+# for debugging early boot. Remove it before usb-signaller starts, or
+# usb-signaller treats the port as taken and cannot switch modes
+# (file transfer, developer network, tethering).
+
+depend() {
+	before usb-signaller
+}
+
+start() {
+	G=/sys/kernel/config/usb_gadget/g1
+	[ -d $G ] || return 0
+	ebegin "Handing the USB port to usb-signaller"
+	echo "" > $G/UDC 2>/dev/null
+	rm -f $G/configs/c.1/ncm.usb0 $G/configs/c.1/acm.usb0
+	rmdir $G/configs/c.1/strings/0x409 $G/configs/c.1 \
+	      $G/functions/ncm.usb0 $G/functions/acm.usb0 \
+	      $G/strings/0x409 $G 2>/dev/null
+	eend 0
+}

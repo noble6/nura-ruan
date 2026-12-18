@@ -1,0 +1,8 @@
+#!/bin/sh
+# arm64 has no "model name" in /proc/cpuinfo, which leaves the processor
+# empty in Settings > About. Show the SoC name through a bind mount.
+m="Qualcomm Snapdragon 7s Gen 2"
+grep -q '^model name' /proc/cpuinfo && exit 0
+awk -v m="$m" '/^processor/ {print; print "model name\t: " m; next} {print}' /proc/cpuinfo > /run/cpuinfo
+mount --bind /run/cpuinfo /proc/cpuinfo
+exit 0

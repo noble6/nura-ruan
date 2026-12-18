@@ -1,0 +1,16 @@
+# Let the logged-in user reach phones and boards connected over USB, for
+# adb, fastboot and the usual flashing tools, without root.
+
+# adb and fastboot are vendor-class interfaces with subclass 0x42
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff420?:*", TAG+="uaccess"
+
+# Qualcomm EDL (9008) and diag
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05c6", TAG+="uaccess"
+# MediaTek BROM / preloader
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0e8d", TAG+="uaccess"
+# Samsung download mode (heimdall, odin4)
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04e8", TAG+="uaccess"
+# Unisoc / Spreadtrum download mode
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1782", TAG+="uaccess"
+# Rockchip maskrom and loader
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2207", TAG+="uaccess"

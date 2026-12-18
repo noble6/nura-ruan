@@ -1,0 +1,52 @@
+From 050db58a14a88d06d462ad9f47705399c62a7951 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Thu, 17 Dec 2026 23:23:41 +0530
+Subject: [PATCH 05/12] software_isp: cancel buffers queued while the ISP is
+ stopped
+
+The simple pipeline stops the software ISP before the capture device.
+A raw frame completing in between was queued to the stopped worker
+thread and its process message was then delivered on the next start,
+before the EGL debayer had created its context, tripping the thread
+assertion in eGL. Return such buffers as canceled and drop any stale
+debayer messages when stopping.
+---
+ src/libcamera/software_isp/software_isp.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index b01fb7b..7c0b39b 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -369,6 +369,23 @@ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
+ 			return -EINVAL;
+ 	}
+ 
++	/*
++	 * The pipeline handler may still receive a raw frame after the ISP has
++	 * been stopped and before the capture device is stopped. Queuing it to
++	 * the stopped worker thread would leave a process message behind that
++	 * is delivered on the next start, before the debayer is started again.
++	 * Return the buffers as canceled instead.
++	 */
++	if (!ispWorkerThread_.isRunning()) {
++		for (const auto &[stream, buffer] : outputs) {
++			buffer->_d()->cancel();
++			outputBufferReady.emit(buffer);
++		}
++		input->_d()->cancel();
++		inputBufferReady.emit(input);
++		return 0;
++	}
++
+ 	queuedInputBuffers_.push_back(input);
+ 
+ 	for (const auto &[stream, buffer] : outputs) {
+@@ -413,6 +430,7 @@ void SoftwareIsp::stop()
+ 
+ 	ispWorkerThread_.exit();
+ 	ispWorkerThread_.wait();
++	ispWorkerThread_.removeMessages(debayer_.get());
+ 
+ 	Thread::current()->dispatchMessages(Message::Type::InvokeMessage, this);
+ 

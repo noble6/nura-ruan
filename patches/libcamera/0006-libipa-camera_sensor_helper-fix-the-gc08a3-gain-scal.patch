@@ -1,0 +1,25 @@
+From bd1f12e6245da9a9a7c48921caa5de88c1815820 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:15:55 +0530
+Subject: [PATCH 06/12] libipa: camera_sensor_helper: fix the gc08a3 gain scale
+
+The gc08a3 driver uses 1024 as unity analogue gain, so the gain is
+code / 1024. The helper multiplied it by 100, reporting gains from 100
+to 1600 instead of 1 to 16.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040e..f62f629 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -514,7 +514,7 @@ public:
+ 	{
+ 		/* From datasheet: 64 at 10bits. */
+ 		blackLevel_ = 4096;
+-		gain_ = AnalogueGainLinear{ 100, 0, 0, 1024 };
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 1024 };
+ 	}
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("gc08a3", CameraSensorHelperGc08a3)

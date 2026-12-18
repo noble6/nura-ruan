@@ -1,0 +1,22 @@
+#!/bin/sh
+# Switch the USB port between file transfer (MTP) and the normal mode
+# (USB network for developers). Used by the "File transfer" quick setting.
+B="busctl --system call com.meego.usb_moded /com/meego/usb_moded com.meego.usb_moded"
+case "$1" in
+get)
+	case "$($B mode_request 2>/dev/null)" in
+	*mtp*) echo mtp ;;
+	*) echo normal ;;
+	esac
+	;;
+mtp)
+	$B set_mode s mtp_ffs_mode >/dev/null
+	;;
+normal)
+	$B set_mode s developer_mode >/dev/null
+	;;
+*)
+	echo "usage: $0 get|mtp|normal" >&2
+	exit 1
+	;;
+esac

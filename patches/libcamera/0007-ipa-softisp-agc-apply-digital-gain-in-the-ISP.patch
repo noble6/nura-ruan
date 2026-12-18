@@ -1,0 +1,75 @@
+From c4b0a87bde610a3cee7c7381d8a2b4cc14974382 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:15:55 +0530
+Subject: [PATCH 07/12] ipa: softisp: agc: apply digital gain in the ISP
+
+When the exposure time and analogue gain reach their limits the AGC
+asks for digital gain, which the software ISP never applied, leaving
+dark scenes underexposed. Apply it through the colour gains, limited by
+a new maxDigitalGain tuning parameter that defaults to 1.
+---
+ src/ipa/softisp/algorithms/agc.cpp | 20 +++++++++++++++++++-
+ src/ipa/softisp/algorithms/agc.h   |  3 +++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index ea234bc..c4fda99 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "agc.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libipa/histogram.h>
+@@ -49,6 +51,8 @@ private:
+ 
+ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	maxDigitalGain_ = std::max(tuningData["maxDigitalGain"].get<double>().value_or(1.0), 1.0);
++
+ 	return agc_.init(tuningData, context.camHelper.get(), {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+@@ -72,9 +76,23 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ }
+ 
+ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext, [[maybe_unused]] DebayerParams *params)
++		  IPAFrameContext &frameContext, DebayerParams *params)
+ {
+ 	agc_.prepare(context.activeState.agc, frameContext.agc);
++
++	/*
++	 * When the exposure time and analogue gain are at their limits, the
++	 * algorithm asks for digital gain to reach the target. Apply it
++	 * through the colour gains, up to the tuned limit.
++	 */
++	const double digitalGain = std::clamp(context.activeState.agc.automatic.digitalGain,
++					      1.0, maxDigitalGain_);
++	if (digitalGain > 1.0) {
++		for (unsigned int i = 0; i < 3; i++)
++			params->gains[i] *= digitalGain;
++		/* The noise is amplified by the same amount */
++		params->denoise *= digitalGain;
++	}
+ }
+ 
+ void Agc::process(IPAContext &context,
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index 10484cb..07d245a 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -35,6 +35,9 @@ public:
+ 
+ private:
+ 	AgcAlgorithm agc_;
++
++	/* Upper limit for the digital gain applied by the ISP */
++	double maxDigitalGain_ = 1.0;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */

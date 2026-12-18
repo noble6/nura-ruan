@@ -1,0 +1,342 @@
+From 422c1933c26295f3d11be5948cbaccfa8e575ed5 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:23:33 +0530
+Subject: [PATCH 10/12] ipa: softisp: af: support AF modes, triggers and focus
+ windows
+
+Handle AfMode (manual, auto, continuous), AfTrigger, AfMetering and
+AfWindows, and report AfState. Focus windows select zones of the
+statistics grid, which gives tap to focus. In continuous mode a tapped
+region is dropped when the scene changes. Stop the coarse sweep once
+the sharpness has clearly fallen past a peak, narrow the fine sweep and
+wait one statistics period less after a lens move.
+---
+ src/ipa/softisp/algorithms/af.cpp | 163 ++++++++++++++++++++++++++++--
+ src/ipa/softisp/algorithms/af.h   |  19 ++++
+ 2 files changed, 173 insertions(+), 9 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index d4401af..c7b82d3 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -3,7 +3,9 @@
+  * Contrast detect auto focus for the software ISP
+  *
+  * Sweeps the lens in coarse steps, then fine steps around the sharpest
+- * position, and holds it until the scene changes. Sharpness comes from the
++ * position, and holds it until the scene changes (continuous mode) or until
++ * the next trigger (auto mode). Focus windows select zones of the statistics
++ * grid, which is how tap to focus is done. Sharpness comes from the
+  * green differences in the CPU statistics, divided by the brightness so
+  * exposure changes during a sweep do not count as focus changes.
+  */
+@@ -15,6 +17,8 @@
+ 
+ #include <libcamera/base/log.h>
+ 
++#include <libcamera/control_ids.h>
++
+ namespace libcamera {
+ 
+ namespace ipa::softisp::algorithms {
+@@ -26,7 +30,10 @@ static constexpr unsigned int kSettleStats = 3;
+ /* Statistics averaged per lens position: one frame is too noisy in dim light */
+ static constexpr unsigned int kSamplesPerPosition = 2;
+ /* Statistics to skip after a lens move: the pipeline runs frames behind */
+-static constexpr unsigned int kMoveSettleStats = 3;
++static constexpr unsigned int kMoveSettleStats = 1;
++/* Stop the coarse sweep after this many positions clearly past the peak */
++static constexpr unsigned int kPastPeakStop = 2;
++static constexpr double kPastPeakRatio = 0.85;
+ /* Rescan when sharpness or brightness drift this far from the locked values */
+ static constexpr double kSharpnessChange = 0.3;
+ static constexpr double kBrightnessChange = 0.3;
+@@ -43,15 +50,124 @@ int Af::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		return -EINVAL;
+ 	}
+ 
++	context.ctrlMap[&controls::AfMode] =
++		ControlInfo(controls::AfModeValues, ControlValue(controls::AfModeContinuous));
++	context.ctrlMap[&controls::AfTrigger] =
++		ControlInfo(controls::AfTriggerValues, ControlValue(controls::AfTriggerStart));
++	context.ctrlMap[&controls::AfMetering] =
++		ControlInfo(controls::AfMeteringValues, ControlValue(controls::AfMeteringAuto));
++	context.ctrlMap[&controls::AfWindows] =
++		ControlInfo(Rectangle{}, Rectangle(0, 0, 65535, 65535), Rectangle{});
++
+ 	return 0;
+ }
+ 
++void Af::setWindows(IPAContext &context, std::span<const Rectangle> windows)
++{
++	/*
++	 * Windows are in sensor output coordinates. Mark every zone of the
++	 * statistics grid that a window overlaps.
++	 */
++	const Size &size = context.sensorInfo.outputSize;
++	constexpr unsigned int grid = SwIspStats::kAfGrid;
++	bool any = false;
++
++	zones_.fill(false);
++	if (!size.width || !size.height)
++		return;
++
++	for (const Rectangle &w : windows) {
++		if (w.isNull())
++			continue;
++
++		const int x0 = std::clamp<int>(w.x * grid / size.width, 0, grid - 1);
++		const int y0 = std::clamp<int>(w.y * grid / size.height, 0, grid - 1);
++		const int x1 = std::clamp<int>((w.x + static_cast<int>(w.width) - 1) * grid /
++					       size.width, x0, grid - 1);
++		const int y1 = std::clamp<int>((w.y + static_cast<int>(w.height) - 1) * grid /
++					       size.height, y0, grid - 1);
++
++		for (int y = y0; y <= y1; y++)
++			for (int x = x0; x <= x1; x++) {
++				zones_[y * grid + x] = true;
++				any = true;
++			}
++	}
++
++	useWindows_ = any;
++}
++
++double Af::zoneSharpness(const SwIspStats *stats) const
++{
++	uint64_t sum = 0;
++	uint64_t samples = 0;
++
++	for (unsigned int i = 0; i < zones_.size(); i++) {
++		if (!zones_[i])
++			continue;
++		sum += stats->sharpZone_[i];
++		samples += stats->sharpZoneSamples_[i];
++	}
++
++	if (!samples)
++		return -1.0;
++
++	return static_cast<double>(sum) / samples;
++}
++
++void Af::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext,
++		      const ControlList &controls)
++{
++	bool rescan = false;
++
++	const auto &mode = controls.get(controls::AfMode);
++	if (mode && *mode != mode_) {
++		mode_ = *mode;
++		/* Entering continuous mode starts scanning by itself */
++		rescan = mode_ == controls::AfModeContinuous;
++		if (mode_ == controls::AfModeAuto)
++			afState_ = controls::AfStateIdle;
++	}
++
++	const auto &metering = controls.get(controls::AfMetering);
++	const auto &windows = controls.get(controls::AfWindows);
++	if (metering && *metering == controls::AfMeteringAuto) {
++		if (useWindows_)
++			rescan |= mode_ == controls::AfModeContinuous;
++		useWindows_ = false;
++	} else if (windows && (!metering || *metering == controls::AfMeteringWindows)) {
++		setWindows(context, *windows);
++		LOG(IPASoftAf, Debug) << "Focus windows set, " << (useWindows_ ? "zones" : "none");
++		rescan |= useWindows_;
++	}
++
++	const auto &trigger = controls.get(controls::AfTrigger);
++	if (trigger) {
++		if (*trigger == controls::AfTriggerStart)
++			rescan = true;
++		else if (*trigger == controls::AfTriggerCancel && state_ != State::Locked) {
++			state_ = State::Locked;
++			lockedValue_ = -1.0;
++			afState_ = controls::AfStateIdle;
++		}
++	}
++
++	if (rescan && mode_ != controls::AfModeManual && state_ != State::Settle) {
++		startScan(0, maxPosition_, coarseStep_, State::Coarse);
++		moveTo(context, scanPos_);
++		afState_ = controls::AfStateScanning;
++		triggered_ = true;
++	}
++}
++
+ int Af::configure(IPAContext &context,
+ 		  [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	state_ = State::Settle;
+ 	settle_ = 0;
+ 	skip_ = 0;
++	afState_ = controls::AfStateIdle;
+ 	context.activeState.af.position = 0;
+ 	context.activeState.af.changed = true;
+ 
+@@ -65,6 +181,7 @@ void Af::startScan(int32_t from, int32_t to, int32_t step, State state)
+ 	scanStep_ = step;
+ 	bestPos_ = scanPos_;
+ 	bestValue_ = -1.0;
++	pastPeak_ = 0;
+ 	sampleSum_ = 0.0;
+ 	samples_ = 0;
+ 	state_ = state;
+@@ -84,7 +201,7 @@ void Af::process(IPAContext &context,
+ 		 [[maybe_unused]] const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext,
+ 		 const SwIspStats *stats,
+-		 [[maybe_unused]] ControlList &metadata)
++		 ControlList &metadata)
+ {
+ 	if (!stats->valid || !stats->numPixels_ || !stats->sharpnessSamples_)
+ 		return;
+@@ -93,8 +210,14 @@ void Af::process(IPAContext &context,
+ 	if (brightness < 1.0)
+ 		return;
+ 
+-	double value = static_cast<double>(stats->sharpness_) /
+-		       stats->sharpnessSamples_ / brightness;
++	double value = -1.0;
++	if (useWindows_)
++		value = zoneSharpness(stats);
++	if (value < 0.0)
++		value = static_cast<double>(stats->sharpness_) / stats->sharpnessSamples_;
++	value /= brightness;
++
++	metadata.set(controls::AfState, afState_);
+ 
+ 	if (skip_) {
+ 		skip_--;
+@@ -104,8 +227,14 @@ void Af::process(IPAContext &context,
+ 	switch (state_) {
+ 	case State::Settle:
+ 		if (++settle_ >= kSettleStats) {
++			if (mode_ != controls::AfModeContinuous && !triggered_) {
++				state_ = State::Locked;
++				lockedValue_ = -1.0;
++				return;
++			}
+ 			startScan(0, maxPosition_, coarseStep_, State::Coarse);
+ 			moveTo(context, scanPos_);
++			afState_ = controls::AfStateScanning;
+ 		}
+ 		return;
+ 
+@@ -122,20 +251,30 @@ void Af::process(IPAContext &context,
+ 		if (value > bestValue_) {
+ 			bestValue_ = value;
+ 			bestPos_ = scanPos_;
++			pastPeak_ = 0;
++		} else if (value < bestValue_ * kPastPeakRatio) {
++			pastPeak_++;
++		} else {
++			pastPeak_ = 0;
+ 		}
+ 
+ 		int32_t next = scanPos_ + scanStep_;
++		const bool stop = state_ == State::Coarse && pastPeak_ >= kPastPeakStop;
+ 
+-		if (next <= scanEnd_) {
++		if (next <= scanEnd_ && !stop) {
+ 			scanPos_ = next;
+ 			moveTo(context, scanPos_);
+ 			return;
+ 		}
+ 
+ 		if (state_ == State::Coarse) {
+-			startScan(bestPos_ - coarseStep_ + fineStep_,
+-				  bestPos_ + coarseStep_ - fineStep_,
++			const double coarseBest = bestValue_;
++			const int32_t coarsePos = bestPos_;
++			startScan(coarsePos - 2 * fineStep_, coarsePos + 2 * fineStep_,
+ 				  fineStep_, State::Fine);
++			/* The centre of the fine sweep was measured already */
++			bestValue_ = coarseBest;
++			bestPos_ = coarsePos;
+ 			moveTo(context, scanPos_);
+ 			return;
+ 		}
+@@ -143,6 +282,8 @@ void Af::process(IPAContext &context,
+ 		LOG(IPASoftAf, Debug) << "Focused at " << bestPos_;
+ 		moveTo(context, bestPos_);
+ 		state_ = State::Locked;
++		afState_ = controls::AfStateFocused;
++		triggered_ = false;
+ 		lockedValue_ = -1.0;
+ 		unstable_ = 0;
+ 		return;
+@@ -163,10 +304,14 @@ void Af::process(IPAContext &context,
+ 		else
+ 			unstable_ = 0;
+ 
+-		if (unstable_ >= kUnstableStats) {
++		/* In auto mode the lens stays put until the next trigger. */
++		if (unstable_ >= kUnstableStats && mode_ == controls::AfModeContinuous) {
+ 			LOG(IPASoftAf, Debug) << "Scene changed, refocusing";
++			/* A tapped region no longer applies to the new scene */
++			useWindows_ = false;
+ 			startScan(0, maxPosition_, coarseStep_, State::Coarse);
+ 			moveTo(context, scanPos_);
++			afState_ = controls::AfStateScanning;
+ 		}
+ 		return;
+ 	}
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index 4f19e0d..5515a3f 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -5,6 +5,11 @@
+ 
+ #pragma once
+ 
++#include <array>
++
++#include <span>
++#include <libcamera/geometry.h>
++
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -22,6 +27,9 @@ public:
+ 
+ 	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+@@ -36,6 +44,8 @@ private:
+ 	};
+ 
+ 	void startScan(int32_t from, int32_t to, int32_t step, State state);
++	void setWindows(IPAContext &context, std::span<const Rectangle> windows);
++	double zoneSharpness(const SwIspStats *stats) const;
+ 	void moveTo(IPAContext &context, int32_t position);
+ 
+ 	int32_t maxPosition_ = 1023;
+@@ -54,11 +64,20 @@ private:
+ 	int32_t scanStep_ = 0;
+ 	int32_t bestPos_ = 0;
+ 	double bestValue_ = 0.0;
++	unsigned int pastPeak_ = 0;
+ 
+ 	/* Locked reference */
+ 	double lockedValue_ = 0.0;
+ 	double lockedBrightness_ = 0.0;
+ 	unsigned int unstable_ = 0;
++
++	/* Controls */
++	int32_t mode_ = 2; /* controls::AfModeContinuous */
++	bool triggered_ = false;
++	bool useWindows_ = false;
++	/* Zones of the statistics grid covered by the focus windows */
++	std::array<bool, SwIspStats::kAfGrid * SwIspStats::kAfGrid> zones_ = {};
++	int32_t afState_ = 0; /* controls::AfStateIdle */
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */

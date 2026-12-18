@@ -1,0 +1,10 @@
+# /etc/conf.d/modemmanager: config file for modemmanager
+
+# Add extra command line options to modemmanager, use with care
+# ModemManager --help for possible values
+# Use quick suspend/resume hooks
+modemmanager_opts="--test-quick-suspend-resume"
+
+# Start before NetworkManager, which otherwise activates ModemManager (and
+# through it polkit) over D-Bus first, so the OpenRC services fail
+rc_before="networkmanager"

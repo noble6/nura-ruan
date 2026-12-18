@@ -1,0 +1,44 @@
+From 808b3382e33cb3b636f8cf52e2f82f79f0197a61 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 01:05:25 +0530
+Subject: [PATCH 3/3] Cap the automatic video resolution
+
+Video is encoded in software, which reaches about 4 frames per second
+with full resolution frames from an 8 MP sensor. Let the automatic
+setting scale the frames to fit 960x960 while keeping the aspect ratio,
+which records at the full frame rate.
+---
+ src/plasmacameramanager.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index ceedb3a..962d41e 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -171,6 +171,9 @@ void PlasmaCameraManager::startRecordingVideo()
+     m_droppedFrames = false; // reset
+     m_frameRecordingCount = 0; // reset frame count for correct timestamps
+ 
++    // The automatic resolution depends on the size of the current frames
++    updateRecorderSettings();
++
+     // Set the correct rotation metadata prior to recording
+     QMediaMetaData metaData;
+     metaData.insert(QMediaMetaData::Orientation, outputOrientationDegrees());
+@@ -366,9 +369,14 @@ void PlasmaCameraManager::updateRecorderSettings()
+ 
+     // Set the resolution
+     switch (m_videoResolution) {
+-    case ResolutionAuto:
+-        m_recorder->setVideoResolution(QSize());
++    case ResolutionAuto: {
++        // Video is encoded in software, which cannot keep up with full
++        // sensor resolutions, so cap it while keeping the aspect ratio
++        QSize size = m_currentFrame.isNull() ? QSize(4, 3) : m_currentFrame.size();
++        size.scale(QSize(960, 960), Qt::KeepAspectRatio);
++        m_recorder->setVideoResolution(QSize(size.width() & ~1, size.height() & ~1));
+         break;
++    }
+     case Resolution540p:
+         m_recorder->setVideoResolution(QSize(960, 540));
+         break;

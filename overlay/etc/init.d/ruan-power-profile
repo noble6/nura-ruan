@@ -1,0 +1,8 @@
+#!/sbin/openrc-run
+description="Apply the power profile to CPU and GPU clocks"
+supervisor=supervise-daemon
+command=/usr/local/bin/ruan-power-profile
+depend() {
+	need dbus
+	after power-profiles-daemon
+}

@@ -1,0 +1,2 @@
+# Let the camera app fire the flash LED at flash current (brightness is opened by 99-flashlight.rules)
+SUBSYSTEMS=="leds", KERNEL=="*:flash", RUN+="/bin/chmod 666 %S%p/flash_brightness %S%p/flash_timeout %S%p/flash_strobe"

@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run the voice call audio path from a profile through /dev/q6apm-raw.
+
+  voicecall.py PROFILE [--playback hw:0,2] [--capture hw:0,3] [--daemon]
+
+Starts the path and holds it until SIGINT/SIGTERM, then stops it; exit
+status is non-zero if any start command failed. With --daemon it follows
+ModemManager instead and runs the path while a call is up.
+"""
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+import pwd
+import struct
+import signal
+import subprocess
+import sys
+import time
+
+Q6APM_RAW_OOB = 1 << 0
+Q6APM_RAW_POOL_RESET = 1 << 1
+
+
+class RawCmd(ctypes.Structure):
+    _fields_ = [
+        ('opcode', ctypes.c_uint32), ('dst_port', ctypes.c_uint32),
+        ('flags', ctypes.c_uint32), ('payload_size', ctypes.c_uint32),
+        ('payload', ctypes.c_uint64), ('rsp', ctypes.c_uint64),
+        ('rsp_size', ctypes.c_uint32), ('rsp_opcode', ctypes.c_uint32),
+        ('status', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
+    ]
+
+
+def _iowr(nr, size):
+    return (3 << 30) | (size << 16) | (ord('Q') << 8) | nr
+
+
+def _iow(nr, size):
+    return (1 << 30) | (size << 16) | (ord('Q') << 8) | nr
+
+
+Q6APM_RAW_CMD = _iowr(1, ctypes.sizeof(RawCmd))
+Q6APM_RAW_EXTERNAL = _iow(2, 4)
+
+NAMES = {
+    0x01001000: 'open', 0x01001001: 'prepare', 0x01001002: 'start', 0x01001003: 'stop',
+    0x01001004: 'close', 0x01001006: 'set_cfg', 0x01001008: 'register_cfg',
+    0x01001009: 'deregister_cfg',
+}
+
+
+def log(msg):
+    print(f'{time.monotonic():.3f} {msg}', flush=True)
+
+
+class Dsp:
+    def __init__(self):
+        self.fd = os.open('/dev/q6apm-raw', os.O_RDWR)
+
+    def external(self, on):
+        fcntl.ioctl(self.fd, Q6APM_RAW_EXTERNAL, ctypes.c_uint32(1 if on else 0))
+
+    def send(self, c, flags=0):
+        data = bytes.fromhex(c['data'])
+        buf = ctypes.create_string_buffer(data, len(data)) if data else None
+        rsp = ctypes.create_string_buffer(64)
+        cmd = RawCmd(opcode=c['op'], dst_port=c['dst'],
+                     flags=flags | (Q6APM_RAW_OOB if c['oob'] else 0),
+                     payload_size=len(data),
+                     payload=ctypes.addressof(buf) if buf else 0,
+                     rsp=ctypes.addressof(rsp), rsp_size=64)
+        fcntl.ioctl(self.fd, Q6APM_RAW_CMD, cmd)
+        return cmd.rsp_opcode, cmd.status
+
+    def close(self):
+        os.close(self.fd)
+
+
+def run(dsp, cmds, what):
+    failed = 0
+    for i, c in enumerate(cmds):
+        name = NAMES.get(c['op'], hex(c['op']))
+        try:
+            rsp, status = dsp.send(c)
+        except OSError as e:
+            log(f'{what} {i} {c["graph"]} {name} dst {c["dst"]:#x}: {e}')
+            failed += 1
+            continue
+        if status:
+            log(f'{what} {i} {c["graph"]} {name} dst {c["dst"]:#x}: DSP error {status:#x}')
+            failed += 1
+        else:
+            log(f'{what} {i} {c["graph"]} {name} ok')
+    return failed
+
+
+def pulse(cmd):
+    """Suspend or resume PulseAudio for the user session, if one is running."""
+    user = os.environ.get('VOICECALL_PULSE_USER', 'user')
+    uid = pwd.getpwnam(user).pw_uid
+    env = dict(os.environ, XDG_RUNTIME_DIR=f'/run/user/{uid}')
+    for target in ('suspend-sink', 'suspend-source'):
+        subprocess.run(['su', '-s', '/bin/sh', user,
+                        '-c', f'XDG_RUNTIME_DIR=/run/user/{uid} pactl {target} @DEFAULT_{target.split("-")[1].upper()}@ {cmd}'],
+                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class VoicePath:
+    """The DSP voice graphs plus the PCMs that keep the codec paths powered."""
+
+    def __init__(self, profile, playback, capture, use_pulse=True):
+        """profile: a profile file, or a directory of speaker.json,
+        headphones.json and headset.json chosen by the jack state."""
+        if os.path.isdir(profile):
+            self.profiles = {n: json.load(open(os.path.join(profile, n + '.json')))
+                             for n in ('speaker', 'headphones', 'headset')
+                             if os.path.exists(os.path.join(profile, n + '.json'))}
+        else:
+            self.profiles = {'speaker': json.load(open(profile))}
+        self.route = None
+        self.prof = self.profiles['speaker']
+        self.playback, self.capture = playback, capture
+        self.use_pulse = use_pulse
+        self.dsp = None
+        self.pcms = []
+        self.level = None
+        self.vol_cmd = None
+
+    def wanted_route(self):
+        """speaker, headphones (3-pole) or headset (4-pole), by the jack switches."""
+        jack = card_switches()
+        if jack.get('Headphone Jack'):
+            if jack.get('Mic Jack') and 'headset' in self.profiles:
+                return 'headset'
+            if 'headphones' in self.profiles:
+                return 'headphones'
+        return 'speaker'
+
+    def select(self, route):
+        self.route = route
+        self.prof = self.profiles[route]
+        # The last start command sets the calibration keys with the volume
+        self.vol_cmd = next((c for c in reversed(self.prof['start'])
+                             if c['dst'] == 4 and int(c['data'][8:16], 16) == 0x6B110008), None)
+
+    def set_volume(self, level):
+        """Select calibration volume level 0..15 while the path runs."""
+        level = max(0, min(15, level))
+        if not self.running or self.vol_cmd is None or level == self.level:
+            return
+        data = bytearray.fromhex(self.vol_cmd['data'])
+        struct.pack_into('<I', data, 28, level)
+        rsp, status = self.dsp.send(dict(self.vol_cmd, data=data.hex()))
+        self.level = level
+        log(f'call volume level {level}' + (f' failed {status:#x}' if status else ''))
+
+    @property
+    def running(self):
+        return self.dsp is not None
+
+    def start(self):
+        if self.running:
+            return 0
+        failed = 0
+        self.select(self.wanted_route())
+        log(f'route {self.route}')
+        pcm = self.prof.get('pcm', {})
+        chans = {'aplay': pcm.get('playback_channels', 2), 'arecord': pcm.get('capture_channels', 2)}
+        self.dsp = Dsp()
+        self.dsp.external(True)
+        if self.use_pulse:
+            pulse(1)
+            time.sleep(0.3)
+        for dev, tool in ((self.playback, 'aplay'), (self.capture, 'arecord')):
+            args = [tool, '-q', '-D', dev, '-f', 'S16_LE', '-r', '48000', '-c', str(chans[tool])]
+            args += ['/dev/zero'] if tool == 'aplay' else ['/dev/null']
+            self.pcms.append(subprocess.Popen(args, stdin=subprocess.DEVNULL))
+        time.sleep(0.5)
+        for p in self.pcms:
+            if p.poll() is not None:
+                log(f'{p.args[0]} exited with {p.returncode}')
+                failed += 1
+        failed += run(self.dsp, self.prof['start'], 'start')
+        self.level = None
+        log(f'call audio running, {failed} errors')
+        if self.use_pulse:
+            self.set_volume(pulse_level())
+        return failed
+
+    def stop(self):
+        if not self.running:
+            return
+        run(self.dsp, self.prof['stop'], 'stop')
+        for p in self.pcms:
+            p.terminate()
+        for p in self.pcms:
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        self.pcms = []
+        self.dsp.external(False)
+        self.dsp.close()
+        self.dsp = None
+        self.level = None
+        if self.use_pulse:
+            pulse(0)
+        log('call audio stopped')
+
+
+# ModemManager call states that carry audio: dialing, ringing-out, active
+MM_AUDIO_STATES = {1, 2, 4}
+
+
+def daemon(path):
+    """Follow ModemManager calls and run the voice path while one is up."""
+    import warnings
+    warnings.filterwarnings('ignore', category=DeprecationWarning)
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    loop = GLib.MainLoop()
+
+    def calls():
+        try:
+            objs = bus.call_sync('org.freedesktop.ModemManager1', '/org/freedesktop/ModemManager1',
+                                 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects',
+                                 None, None, Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        except GLib.Error:
+            return []
+        out = []
+        for modem, ifaces in objs.items():
+            voice = ifaces.get('org.freedesktop.ModemManager1.Modem.Voice')
+            for c in (voice or {}).get('Calls', []):
+                try:
+                    st = bus.call_sync('org.freedesktop.ModemManager1', c,
+                                       'org.freedesktop.DBus.Properties', 'Get',
+                                       GLib.Variant('(ss)', ('org.freedesktop.ModemManager1.Call', 'State')),
+                                       None, Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+                except GLib.Error:
+                    continue
+                out.append((c, st))
+        return out
+
+    timers = {'volume': 0}
+
+    def update(*_):
+        cs = calls()
+        want = any(st in MM_AUDIO_STATES for _, st in cs)
+        if want != path.running:
+            log(f'calls {cs}: audio {"on" if want else "off"}')
+            if want:
+                if path.use_pulse:
+                    pulse_profile(path.wanted_route())
+                path.start()
+                # follow the volume keys only while a call runs
+                if path.use_pulse and not timers['volume']:
+                    timers['volume'] = GLib.timeout_add(700, volume)
+            else:
+                path.stop()
+        return False
+
+    def on_mm_signal(conn, sender, obj, iface, member, params):
+        # ModemManager also reports signal strength and other modem
+        # properties all the time; only call changes matter here
+        if iface == 'org.freedesktop.DBus.Properties' and '/Call' not in obj:
+            return
+        GLib.idle_add(update)
+
+    # Call objects come and go and change state: re-check on any such signal
+    for iface in ('org.freedesktop.ModemManager1.Call', 'org.freedesktop.ModemManager1.Modem.Voice',
+                  'org.freedesktop.DBus.Properties', 'org.freedesktop.DBus.ObjectManager'):
+        bus.signal_subscribe('org.freedesktop.ModemManager1', iface, None, None, None,
+                             Gio.DBusSignalFlags.NONE, on_mm_signal)
+    # in case a signal is missed
+    GLib.timeout_add_seconds(30, lambda: (update(), True)[1])
+
+    # Follow the volume keys: they change the (suspended) default sink
+    def volume():
+        if not path.running:
+            timers['volume'] = 0
+            return False
+        if path.wanted_route() != path.route:
+            # plugged or unplugged during the call: rebuild the path
+            log(f'route change to {path.wanted_route()}')
+            path.stop()
+            pulse_profile(path.wanted_route())
+            path.start()
+        path.set_volume(pulse_level())
+        return True
+
+    def quit(*_):
+        loop.quit()
+        return False
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit)
+    # Follow the jack outside calls too: switch the card profile to match
+    if path.use_pulse:
+        state = {'pending': False}
+
+        def follow_jack():
+            state['pending'] = False
+            if not path.running:
+                pulse_profile(path.wanted_route())
+            return False
+
+        def on_event(fd, cond):
+            # read the raw pipe: a buffered reader would hold back later events
+            data = os.read(fd, 4096)
+            if not data:
+                return False
+            if b'Jack' in data and not state['pending']:
+                state['pending'] = True
+                GLib.timeout_add(400, follow_jack)
+            return True
+
+        def die_with_parent():
+            # PR_SET_PDEATHSIG: end the monitor when the daemon stops
+            import ctypes
+            ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+
+        mon = subprocess.Popen(['alsactl', 'monitor', 'hw:0'], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, mon.stdout.fileno(),
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP, on_event)
+        follow_jack()
+
+    log('watching ModemManager calls')
+    update()
+    try:
+        loop.run()
+    finally:
+        path.stop()
+    return 0
+
+
+def card_switches():
+    """Jack switches of card 0 (CARD controls such as 'Headphone Jack')."""
+    out = {}
+    r = subprocess.run(['amixer', '-c0', 'contents'], capture_output=True, text=True)
+    name = None
+    for line in r.stdout.splitlines():
+        if line.startswith('numid='):
+            name = line.split("name='", 1)[1].rstrip("'") if "iface=CARD" in line else None
+        elif name and ': values=' in line:
+            out[name] = line.split('=', 1)[1].strip() == 'on'
+            name = None
+    return out
+
+
+def pulse_cmd(args):
+    """Run pactl in the user session and return its output."""
+    user = os.environ.get('VOICECALL_PULSE_USER', 'user')
+    uid = pwd.getpwnam(user).pw_uid
+    r = subprocess.run(['su', '-s', '/bin/sh', user, '-c',
+                        f'XDG_RUNTIME_DIR=/run/user/{uid} pactl ' + args],
+                       capture_output=True, text=True)
+    return r.stdout
+
+
+# UCM device names that make up each route's card profile
+ROUTE_DEVICES = {
+    'speaker': ({'Speaker'}, {'Headset', 'Headphones'}),
+    'headphones': ({'Headphones'}, {'Headset'}),
+    'headset': ({'Headphones', 'Headset'}, set()),
+}
+
+
+def pulse_profile(route):
+    """Switch the sound card to the UCM profile for the route.
+
+    PulseAudio does not reliably leave a profile whose jack went away,
+    so the jack state decides the profile here.
+    """
+    want, avoid = ROUTE_DEVICES[route]
+    card, active, best = None, None, None
+    for line in pulse_cmd('list cards').splitlines():
+        line = line.strip()
+        if line.startswith('Name: alsa_card.'):
+            card = line.split(': ', 1)[1]
+        elif line.startswith('Active Profile:'):
+            active = line.split(': ', 1)[1]
+        elif card and line.startswith('HiFi (') and '):' in line:
+            name = line.split('):', 1)[0] + ')'
+            devs = set(d.strip() for d in name[name.index('(') + 1:-1].split(','))
+            if want <= devs and not (avoid & devs) and 'available: no' not in line:
+                prio = int(line.rsplit('priority: ', 1)[1].split(',')[0])
+                if best is None or prio > best[0]:
+                    best = (prio, name)
+    if card and best and best[1] != active:
+        pulse_cmd(f'set-card-profile {card} "{best[1]}"')
+        log(f'sound card profile {best[1]}')
+        # The codec attaches its SoundWire ports when a PCM is opened, but
+        # PulseAudio opens the new sink before UCM enables the device, so
+        # that first session stays silent.  Reopen the sink and source once.
+        time.sleep(0.3)
+        for kind in ('sink', 'source'):
+            for line in pulse_cmd(f'list short {kind}s').splitlines():
+                name = line.split('\t')[1] if '\t' in line else ''
+                if name.startswith('alsa_') and not name.endswith('.monitor'):
+                    pulse_cmd(f'suspend-{kind} {name} 1')
+                    pulse_cmd(f'suspend-{kind} {name} 0')
+
+
+def pulse_level():
+    """Map the default sink volume (the Plasma volume keys) to level 0..15."""
+    user = os.environ.get('VOICECALL_PULSE_USER', 'user')
+    uid = pwd.getpwnam(user).pw_uid
+    r = subprocess.run(['su', '-s', '/bin/sh', user, '-c',
+                        f'XDG_RUNTIME_DIR=/run/user/{uid} pactl get-sink-volume @DEFAULT_SINK@; '
+                        f'XDG_RUNTIME_DIR=/run/user/{uid} pactl get-sink-mute @DEFAULT_SINK@'],
+                       capture_output=True, text=True)
+    pcts = [int(x[:-1]) for x in r.stdout.split() if x.endswith('%')]
+    if not pcts:
+        return 15
+    if 'Mute: yes' in r.stdout:
+        return 0
+    return round(min(100, max(pcts)) * 15 / 100)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('profile')
+    ap.add_argument('--playback', default='hw:0,2')
+    ap.add_argument('--capture', default='hw:0,3')
+    ap.add_argument('--no-pulse', action='store_true')
+    ap.add_argument('--daemon', action='store_true',
+                    help='run the path whenever ModemManager has a call up')
+    a = ap.parse_args()
+
+    path = VoicePath(a.profile, a.playback, a.capture, not a.no_pulse)
+    if a.daemon:
+        return daemon(path)
+
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+    failed = 0
+    try:
+        failed = path.start()
+        while not stop:
+            time.sleep(0.2)
+    finally:
+        path.stop()
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

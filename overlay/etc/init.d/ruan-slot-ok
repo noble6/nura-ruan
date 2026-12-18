@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+
+description="Mark this boot slot as good for the bootloader"
+
+# ABL counts every boot down from 7 and stops booting the slot at 0 unless
+# something marks it successful, which Android's boot HAL normally does.
+
+depend() {
+	after localmount
+}
+
+start() {
+	ebegin "Marking the boot slot successful"
+	qbootctl -m >/dev/null 2>&1
+	eend $?
+}

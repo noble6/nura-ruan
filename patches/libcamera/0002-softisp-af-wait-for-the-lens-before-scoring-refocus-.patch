@@ -1,0 +1,80 @@
+From b7a5006b9106b71204128f8a6409e77a6d645a7f Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Thu, 17 Dec 2026 22:09:45 +0530
+Subject: [PATCH 02/12] softisp: af: wait for the lens before scoring, refocus
+ on any change
+
+---
+ src/ipa/softisp/algorithms/af.cpp | 17 +++++++++++++----
+ src/ipa/softisp/algorithms/af.h   |  1 +
+ 2 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 4d5db78..1afc9a9 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -25,10 +25,12 @@ LOG_DEFINE_CATEGORY(IPASoftAf)
+ static constexpr unsigned int kSettleStats = 3;
+ /* Stop the coarse sweep once sharpness falls this far below the best */
+ static constexpr double kPastPeak = 0.8;
++/* Statistics to skip after a lens move: the pipeline runs frames behind */
++static constexpr unsigned int kMoveSettleStats = 3;
+ /* Rescan when sharpness or brightness drift this far from the locked values */
+-static constexpr double kSharpnessDrop = 0.75;
+-static constexpr double kBrightnessChange = 0.4;
+-static constexpr unsigned int kUnstableStats = 3;
++static constexpr double kSharpnessChange = 0.3;
++static constexpr double kBrightnessChange = 0.3;
++static constexpr unsigned int kUnstableStats = 4;
+ 
+ int Af::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -49,6 +51,7 @@ int Af::configure(IPAContext &context,
+ {
+ 	state_ = State::Settle;
+ 	settle_ = 0;
++	skip_ = 0;
+ 	context.activeState.af.position = 0;
+ 	context.activeState.af.changed = true;
+ 
+@@ -72,6 +75,7 @@ void Af::moveTo(IPAContext &context, int32_t position)
+ 
+ 	context.activeState.af.position = position;
+ 	context.activeState.af.changed = true;
++	skip_ = kMoveSettleStats;
+ }
+ 
+ void Af::process(IPAContext &context,
+@@ -90,6 +94,11 @@ void Af::process(IPAContext &context,
+ 	double value = static_cast<double>(stats->sharpness_) /
+ 		       stats->sharpnessSamples_ / brightness;
+ 
++	if (skip_) {
++		skip_--;
++		return;
++	}
++
+ 	switch (state_) {
+ 	case State::Settle:
+ 		if (++settle_ >= kSettleStats) {
+@@ -140,7 +149,7 @@ void Af::process(IPAContext &context,
+ 			return;
+ 		}
+ 
+-		if (value < lockedValue_ * kSharpnessDrop ||
++		if (std::abs(value - lockedValue_) > lockedValue_ * kSharpnessChange ||
+ 		    std::abs(brightness - lockedBrightness_) >
+ 			    lockedBrightness_ * kBrightnessChange)
+ 			unstable_++;
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index ef6e231..fb76121 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -44,6 +44,7 @@ private:
+ 
+ 	State state_ = State::Settle;
+ 	unsigned int settle_ = 0;
++	unsigned int skip_ = 0;
+ 
+ 	/* Current scan */
+ 	int32_t scanPos_ = 0;

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stop the modem before the kernel tears down IPA under it at reboot
+for r in /sys/class/remoteproc/*; do
+	[ "$(cat "$r/name")" = modem ] && [ "$(cat "$r/state")" = running ] &&
+		echo stop > "$r/state"
+done
+exit 0

@@ -1,0 +1,13 @@
+alpine-base postmarketos-base postmarketos-base-openrc weston weston-backend-drm weston-shell-desktop weston-terminal evtest libinput libinput-tools mesa-dri-gallium font-dejavu foot htop curl qmi-utils xdg-terminal-exec plasma-mobile callaudiod feedbackd postmarketos-usb-moded udisks2 bluedevil breeze geoclue iio-sensor-proxy kunifiedpush kscreen kwallet-pam modemmanager modemmanager-openrc polkit-kde-agent-1 powerdevil power-profiles-daemon urfkill xdg-desktop-portal-kde tinydm tinydm-openrc postmarketos-base-ui postmarketos-base-ui-audio postmarketos-base-ui-networkmanager postmarketos-base-ui-wifi breeze-gtk kde-gtk-config ocean-sound-theme plasma-mobile-sounds kdeplasma-addons plasma-workspace-wallpapers discover discover-backend-flatpak kclock kweather kalk plasma-dialer spacebar koko elisa haruna dolphin ark okular qmlkonsole merkuro spectacle plasma-camera kdeconnect firefox mobile-config-firefox snapshot xwayland gst-libav ffmpegthumbs kdegraphics-thumbnailers qt6-qtimageformats libheif flac lame dav1d mesa-vulkan-freedreno vulkan-tools android-tools usbutils exfatprogs ntfs-3g-progs
+qbootctl
+polkit-elogind
+polkit-elogind-libs
+kate
+telegram-desktop
+rtkit
+rtkit-openrc
+yaml
+gnutls
+libheif
+81voltd
+81voltd-openrc

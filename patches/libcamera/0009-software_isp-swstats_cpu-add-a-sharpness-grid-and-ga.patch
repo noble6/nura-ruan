@@ -1,0 +1,170 @@
+From 85ce50e402a1b7d50d268804750cbe9e52f12b49 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Fri, 18 Dec 2026 00:23:33 +0530
+Subject: [PATCH 09/12] software_isp: swstats_cpu: add a sharpness grid and
+ gather stats every other frame
+
+Accumulate the green differences in an 8x8 grid of zones as well as for
+the whole frame, so the focus algorithm can measure a region of the
+image. Gather statistics every second frame instead of every fourth so
+a focus sweep needs half the time.
+---
+ .../internal/software_isp/swisp_stats.h       | 17 +++++++++++
+ .../internal/software_isp/swstats_cpu.h       | 10 ++++++-
+ src/libcamera/software_isp/swstats_cpu.cpp    | 30 +++++++++++++++++--
+ 3 files changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index da12eac..96a63a2 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -53,6 +53,23 @@ struct SwIspStats {
+ 	 * \brief Number of differences accumulated in \a sharpness_
+ 	 */
+ 	uint64_t sharpnessSamples_;
++	/**
++	 * \brief Number of zones per row and per column of the sharpness grid
++	 */
++	static constexpr unsigned int kAfGrid = 8;
++	/**
++	 * \brief Sharpness sums per zone, row major, for focusing on a region
++	 */
++	std::array<uint64_t, kAfGrid * kAfGrid> sharpZone_;
++	/**
++	 * \brief Number of differences accumulated in each \a sharpZone_
++	 */
++	std::array<uint32_t, kAfGrid * kAfGrid> sharpZoneSamples_;
++	/**
++	 * \brief Grid row of the line being processed, internal to the
++	 * statistics calculation
++	 */
++	unsigned int zoneRow_;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..b4255f9 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -44,7 +46,7 @@ public:
+ 	 * Run stats once every 4 frames to ensure any previous
+ 	 * exposure changes have been applied.
+ 	 */
+-	static constexpr uint32_t kStatPerNumFrames = 4;
++	static constexpr uint32_t kStatPerNumFrames = 2;
+ 
+ 	bool isValid() const { return sharedStats_.fd().isValid(); }
+ 
+@@ -67,6 +69,9 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
++		stats_[statsBufferIndex].zoneRow_ =
++			std::min<unsigned int>((y - window_.y) * SwIspStats::kAfGrid / window_.height,
++					       SwIspStats::kAfGrid - 1);
+ 		(this->*stats0_)(src, stats_[statsBufferIndex]);
+ 	}
+ 
+@@ -79,6 +84,9 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
++		stats_[statsBufferIndex].zoneRow_ =
++			std::min<unsigned int>((y - window_.y) * SwIspStats::kAfGrid / window_.height,
++					       SwIspStats::kAfGrid - 1);
+ 		(this->*stats2_)(src, stats_[statsBufferIndex]);
+ 	}
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 2826cea..8b87692 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -190,7 +192,14 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	uint64_t sharp = 0;               \
+ 	uint64_t nSharp = 0;              \
+ 	unsigned int prevG = 0;           \
+-	bool havePrevG = false;
++	bool havePrevG = false;           \
++	unsigned int zoneIt = 0;          \
++	const unsigned int itPerZone =    \
++		std::max(1u, window_.width / 4 / SwIspStats::kAfGrid); \
++	uint64_t *zoneSharp = stats.sharpZone_.data() + \
++		stats.zoneRow_ * SwIspStats::kAfGrid; \
++	uint32_t *zoneN = stats.sharpZoneSamples_.data() + \
++		stats.zoneRow_ * SwIspStats::kAfGrid;
+ 
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div)      \
+ 	if (r < kSaturationThreshold * (div) && \
+@@ -203,9 +212,15 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	}                                       \
+                                                 \
+ 	if (havePrevG) {                        \
+-		sharp += g > prevG ? g - prevG : prevG - g; \
++		unsigned int diff = g > prevG ? g - prevG : prevG - g; \
++		unsigned int zone = std::min(zoneIt / itPerZone, \
++					     SwIspStats::kAfGrid - 1); \
++		sharp += diff;                  \
+ 		nSharp++;                       \
++		zoneSharp[zone] += diff;        \
++		zoneN[zone]++;                  \
+ 	}                                       \
++	zoneIt++;                               \
+ 	prevG = g;                              \
+ 	havePrevG = true;                       \
+                                                 \
+@@ -422,6 +437,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 		s.numPixels_ = 0;
+ 		s.sharpness_ = 0;
+ 		s.sharpnessSamples_ = 0;
++		s.sharpZone_.fill(0);
++		s.sharpZoneSamples_.fill(0);
++		s.zoneRow_ = 0;
+ 		s.yHistogram.fill(0);
+ 	}
+ }
+@@ -442,12 +460,18 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->numPixels_ = 0;
+ 		sharedStats_->sharpness_ = 0;
+ 		sharedStats_->sharpnessSamples_ = 0;
++		sharedStats_->sharpZone_.fill(0);
++		sharedStats_->sharpZoneSamples_.fill(0);
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+ 			sharedStats_->numPixels_ += s.numPixels_;
+ 			sharedStats_->sharpness_ += s.sharpness_;
+ 			sharedStats_->sharpnessSamples_ += s.sharpnessSamples_;
++			for (unsigned int j = 0; j < s.sharpZone_.size(); j++) {
++				sharedStats_->sharpZone_[j] += s.sharpZone_[j];
++				sharedStats_->sharpZoneSamples_[j] += s.sharpZoneSamples_[j];
++			}
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+@@ -626,6 +650,8 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
++		stats_[0].zoneRow_ = std::min<unsigned int>(y * SwIspStats::kAfGrid / window_.height,
++							    SwIspStats::kAfGrid - 1);
+ 		(this->*stats0_)(linePointers, stats_[0]);
+ 		src += stride_ * 2;
+ 	}

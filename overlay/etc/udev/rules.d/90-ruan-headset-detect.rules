@@ -1,0 +1,5 @@
+# The WCD9370 reports headset plug events in-band on the TX SoundWire bus.
+# Stock keeps that bus always on; once it stops its clock, plug events are
+# not seen in mainline, so keep the controller and its devices active.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="33b0000.soundwire", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="soundwire", KERNELS=="33b0000.soundwire", ATTR{power/control}="on"

@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+# Charge-only mode: the PMIC powered the tablet up because a charger was
+# plugged in while it was off. Show the battery level instead of starting
+# the desktop. Short press of power: show it again. Hold power: start
+# normally. Charger unplugged: power off.
+import fcntl, os, select, signal, struct, subprocess, sys, time
+
+PS = '/sys/class/power_supply/'
+BL = '/sys/class/backlight/backlight/brightness'
+KEY = '/dev/input/event0'          # pmic_pwrkey
+EVIOCGRAB = 0x40044590
+EV = struct.Struct('llHHi')
+SHOW_S, HOLD_S, UNPLUG_S = 15, 1.5, 4
+
+
+def charger_boot():
+    args = open('/proc/cmdline').read()
+    for a in args.replace(' ', ',').split(','):
+        if a.startswith('bootinfo.pureason='):
+            r = int(a.split('=', 1)[1], 16) & 0xff
+            # bit 0 hard/warm reset, 7 power key; 3 DC, 4 USB, 6 cable
+            return bool(r & 0x58) and not r & 0x81
+    return False
+
+
+def read(path, default=''):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return default
+
+
+def plugged():
+    return any(read(PS + d + '/online') == '1' for d in os.listdir(PS)
+               if read(PS + d + '/type') in ('USB', 'Mains', 'Wireless'))
+
+
+def draw(tty):
+    cap = read(PS + 'qcom-battmgr-bat/capacity', '?')
+    st = read(PS + 'qcom-battmgr-bat/status', '')
+    msg = 'Charging' if st == 'Charging' else ('Full' if st == 'Full' else st)
+    tty.write('\033[2J\033[H\033[?25l' + '\n' * 36 +
+              ('%s  %s%%' % (msg, cap)).center(100) + '\n\n' +
+              'Hold the power button to start'.center(100) + '\n')
+    tty.flush()
+
+
+def main():
+    if not charger_boot():
+        return 0
+    # After a charger power-on the backlight starts near zero; never hand
+    # the desktop a darker screen than 40%
+    top = int(read(BL.replace('brightness', 'max_brightness'), '2536'))
+    bright = str(max(int(read(BL, '0') or 0), top * 2 // 5))
+    tty = open('/dev/tty1', 'w')
+    subprocess.run(['chvt', '1'])
+    key = os.open(KEY, os.O_RDONLY)
+    fcntl.ioctl(key, EVIOCGRAB, 1)      # keep logind from powering off
+    shown = time.monotonic()
+    down = None
+    gone = None
+
+    def screen(on):
+        # blank the console too, so the panel itself goes off
+        for path, val in ((BL, bright if on else '0'),
+                          ('/sys/class/graphics/fb0/blank', '0' if on else '1')):
+            try:
+                with open(path, 'w') as f:
+                    f.write(val)
+            except OSError:
+                pass
+
+    def stop(*_):
+        screen(True)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+
+    draw(tty)
+    while True:
+        r, _, _ = select.select([key], [], [], 1)
+        now = time.monotonic()
+        if r:
+            for _ in range(16):
+                try:
+                    data = os.read(key, EV.size)
+                except BlockingIOError:
+                    break
+                _, _, typ, code, val = EV.unpack(data)
+                if typ == 1 and code == 116:    # KEY_POWER
+                    if val == 1:
+                        down = now
+                    elif val == 0 and down is not None:
+                        down = None
+                        screen(True)
+                        draw(tty)
+                        shown = now
+                break
+        if down is not None and now - down >= HOLD_S:
+            break                               # start the desktop
+        if shown and now - shown >= SHOW_S:
+            screen(False)
+            shown = 0
+        elif shown and int(now) % 10 == 0:
+            draw(tty)
+        if plugged():
+            gone = None
+        elif gone is None:
+            gone = now
+        elif now - gone >= UNPLUG_S:
+            tty.write('\033[2J\033[H' + '\n' * 36 + 'Powering off'.center(100) + '\n')
+            tty.flush()
+            subprocess.run(['poweroff'])
+            time.sleep(60)
+    fcntl.ioctl(key, EVIOCGRAB, 0)
+    screen(True)
+    tty.write('\033[2J\033[H' + '\n' * 36 + 'Starting'.center(100) + '\n\033[?25h')
+    tty.flush()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

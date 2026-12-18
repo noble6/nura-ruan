@@ -1,0 +1,36 @@
+#!/bin/sh
+# Apply the power-profiles-daemon profile to the CPU and GPU clocks: the
+# daemon has no backend for this SoC, so on its own the profile changes
+# nothing. Power saver caps the clocks, balanced and performance lift them.
+cap() {
+	for p in /sys/devices/system/cpu/cpufreq/policy*; do
+		hw=$(cat $p/cpuinfo_max_freq)
+		case "$1" in
+		power-saver)
+			# about 70% of each cluster's top speed
+			echo $((hw * 7 / 10)) > $p/scaling_max_freq ;;
+		*)	echo $hw > $p/scaling_max_freq ;;
+		esac
+	done
+	for g in /sys/class/devfreq/*.gpu; do
+		[ -e "$g" ] || continue
+		top=$(tr ' ' '\n' < $g/available_frequencies | sort -n | tail -1)
+		case "$1" in
+		power-saver)
+			lim=$(tr ' ' '\n' < $g/available_frequencies | sort -n | awk -v t=$top '$1 <= t*6/10' | tail -1)
+			echo $lim > $g/max_freq ;;
+		*)	echo $top > $g/max_freq ;;
+		esac
+	done
+}
+last=
+while :; do
+	cur=$(dbus-send --system --print-reply=literal --dest=org.freedesktop.UPower.PowerProfiles \
+		/org/freedesktop/UPower/PowerProfiles org.freedesktop.DBus.Properties.Get \
+		string:org.freedesktop.UPower.PowerProfiles string:ActiveProfile 2>/dev/null | awk '{print $NF}')
+	if [ -n "$cur" ] && [ "$cur" != "$last" ]; then
+		cap "$cur"
+		last=$cur
+	fi
+	sleep 3
+done

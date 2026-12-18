@@ -1,0 +1,43 @@
+#!/bin/sh
+# First boot: create a mobile data connection with the APN for the SIM
+# in the tablet. Runs once per install, so a connection the user deletes
+# is not created again.
+M=/var/lib/ruan/apn-auto-done
+DB=/usr/share/mobile-broadband-provider-info/serviceproviders.xml
+[ -e $M ] && exit 0
+i=0
+# wait for NetworkManager and a modem with a SIM
+while [ $i -lt 120 ]; do
+	nmcli -t general status >/dev/null 2>&1 &&
+		mmcli -m any 2>/dev/null | grep -q "primary sim path: /" && break
+	sleep 5; i=$((i+1))
+done
+[ $i -lt 120 ] || { logger -t nura-apn "no modem or SIM, will retry next boot"; exit 0; }
+mkdir -p ${M%/*}
+if nmcli -t -f TYPE con show | grep -q '^gsm$'; then
+	: > $M; exit 0
+fi
+# the SIM's home operator (MCC+MNC), as ModemManager reads it
+sim=$(mmcli -m any | sed -n 's|.*primary sim path: \(/.*\)|\1|p')
+op=$(mmcli -i "$sim" | sed -n 's/.*operator id: *\([0-9]*\).*/\1/p')
+apn=
+# NetworkManager's own lookup (gsm.auto-config) never starts the bearer
+# here, so look the APN up in the same database
+[ -n "$op" ] && [ -r $DB ] && apn=$(python3 -I - "$op" "$DB" <<'PY'
+import sys, xml.etree.ElementTree as ET
+op, db = sys.argv[1], sys.argv[2]
+for p in ET.parse(db).iter("provider"):
+    if any(n.get("mcc", "") + n.get("mnc", "") == op for n in p.iter("network-id")):
+        for a in p.iter("apn"):
+            if any(u.get("type") == "internet" for u in a.iter("usage")):
+                print(a.get("value")); sys.exit()
+PY
+)
+# else the APN the network gave the modem when it attached
+[ -n "$apn" ] || apn=$(mmcli -m any | sed -n 's/.*initial bearer apn: *\([^ ]*\).*/\1/p')
+[ -n "$apn" ] || { logger -t nura-apn "no APN found for operator $op"; exit 0; }
+if nmcli con add type gsm ifname '*' con-name "Mobile data" gsm.apn "$apn" \
+	connection.autoconnect yes >/dev/null; then
+	logger -t nura-apn "created Mobile data connection, APN $apn (operator $op)"
+	: > $M
+fi

@@ -1,0 +1,73 @@
+From 202837904b23c0503a52e7af168b1827a58b406a Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Thu, 17 Dec 2026 22:11:34 +0530
+Subject: [PATCH 03/12] softisp: af: sweep the whole range and average two
+ frames per step
+
+---
+ src/ipa/softisp/algorithms/af.cpp | 17 ++++++++++++-----
+ src/ipa/softisp/algorithms/af.h   |  2 ++
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 1afc9a9..d4401af 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -23,8 +23,8 @@ LOG_DEFINE_CATEGORY(IPASoftAf)
+ 
+ /* Valid statistics to wait for after start before the first sweep */
+ static constexpr unsigned int kSettleStats = 3;
+-/* Stop the coarse sweep once sharpness falls this far below the best */
+-static constexpr double kPastPeak = 0.8;
++/* Statistics averaged per lens position: one frame is too noisy in dim light */
++static constexpr unsigned int kSamplesPerPosition = 2;
+ /* Statistics to skip after a lens move: the pipeline runs frames behind */
+ static constexpr unsigned int kMoveSettleStats = 3;
+ /* Rescan when sharpness or brightness drift this far from the locked values */
+@@ -65,6 +65,8 @@ void Af::startScan(int32_t from, int32_t to, int32_t step, State state)
+ 	scanStep_ = step;
+ 	bestPos_ = scanPos_;
+ 	bestValue_ = -1.0;
++	sampleSum_ = 0.0;
++	samples_ = 0;
+ 	state_ = state;
+ }
+ 
+@@ -110,16 +112,21 @@ void Af::process(IPAContext &context,
+ 	case State::Coarse:
+ 	case State::Fine: {
+ 		/* These statistics belong to the lens at scanPos_. */
++		sampleSum_ += value;
++		if (++samples_ < kSamplesPerPosition)
++			return;
++		value = sampleSum_ / samples_;
++		sampleSum_ = 0.0;
++		samples_ = 0;
++
+ 		if (value > bestValue_) {
+ 			bestValue_ = value;
+ 			bestPos_ = scanPos_;
+ 		}
+ 
+-		bool pastPeak = state_ == State::Coarse &&
+-				value < bestValue_ * kPastPeak;
+ 		int32_t next = scanPos_ + scanStep_;
+ 
+-		if (!pastPeak && next <= scanEnd_) {
++		if (next <= scanEnd_) {
+ 			scanPos_ = next;
+ 			moveTo(context, scanPos_);
+ 			return;
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index fb76121..4f19e0d 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -45,6 +45,8 @@ private:
+ 	State state_ = State::Settle;
+ 	unsigned int settle_ = 0;
+ 	unsigned int skip_ = 0;
++	unsigned int samples_ = 0;
++	double sampleSum_ = 0.0;
+ 
+ 	/* Current scan */
+ 	int32_t scanPos_ = 0;

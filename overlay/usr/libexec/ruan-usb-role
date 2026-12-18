@@ -1,0 +1,14 @@
+#!/bin/sh
+# Keep the USB controller in host mode while the Type-C port is the data
+# host (a phone, drive or adapter is attached). usb-signaller sets the
+# "device" role when it applies its default gadget mode, without looking
+# at what is plugged in, which drops attached USB devices.
+T=/sys/class/typec/port0
+R=/sys/class/usb_role/a600000.usb-role-switch/role
+sleep 1
+[ -e /sys/class/typec/port0-partner ] || exit 0
+case "$(cat $T/data_role 2>/dev/null)" in
+*"[host]"*)
+	[ "$(cat $R)" = host ] || { echo host > $R; logger -t ruan-usb "USB device attached: controller back to host mode"; }
+	;;
+esac

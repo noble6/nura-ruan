@@ -1,0 +1,67 @@
+#!/bin/sh
+# Unlock fast charging on Xiaomi chargers.
+#
+# The charger firmware only leaves the 18 W profile after the charger has been
+# identified over USB PD vendor messages, which needs the tablet to be the
+# data host. On every new PD attach that is not a computer, swap the data role,
+# check that the partner is a Xiaomi adapter and send the verified message.
+# The charge pump runs at about twice the battery voltage and the adapter
+# offers at most 3 A, so the input stays around 24 W.
+
+D=/sys/kernel/debug/qcom_battmgr
+U=/sys/class/power_supply/qcom-battmgr-usb
+P=/sys/class/typec/port0
+XIAOMI_SVID=10007
+
+[ -d $D ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+rd() { echo $1 > $D/xm_prop && cat $D/xm_value; }
+wr() { echo $1 > $D/xm_prop && echo $2 > $D/xm_value; }
+log() { logger -t ruan-fastcharge "$*"; }
+
+udc_state() { cat /sys/class/udc/*/state 2>/dev/null | head -1; }
+
+unlock() {
+	# A computer enumerates the gadget within a few seconds; leave it alone.
+	sleep 5
+	[ "$(cat $U/online)" = 1 ] || return
+	case "$(udc_state)" in
+	configured|addressed|suspended) log "data host present, skipping"; return ;;
+	esac
+	[ "$(cat $P/power_operation_mode 2>/dev/null)" = usb_power_delivery ] || return
+
+	svid=0
+	for try in 1 2 3; do
+		echo host > $P/data_role 2>/dev/null
+		sleep 3
+		svid=$(rd 18)
+		[ "$svid" = $XIAOMI_SVID ] && break
+	done
+	if [ "$svid" != $XIAOMI_SVID ]; then
+		log "partner svid $svid is not Xiaomi"
+		echo device > $P/data_role 2>/dev/null
+		return
+	fi
+
+	wr 7 1
+	wr 8 1
+	sleep 2
+	wr 13 1
+	sleep 2
+	wr 19 1
+	wr 7 0
+	sleep 5
+	log "adapter $(rd 17) verified, apdo max $(rd 25) W, fast mode $(rd 6)"
+}
+
+# Already unlocked (service restart while charging): do not renegotiate.
+last=0
+[ "$(rd 19)" = 1 ] && [ "$(rd 6)" = 1 ] && last=1
+while :; do
+	now=$(cat $U/online 2>/dev/null || echo 0)
+	if [ "$now" = 1 ] && [ "$last" != 1 ]; then
+		unlock
+	fi
+	last=$now
+	sleep 2
+done

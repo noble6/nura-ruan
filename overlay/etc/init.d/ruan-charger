@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+
+description="Charge-only mode when a charger powered the tablet on"
+
+depend() {
+	need localmount
+	# keep the USB network and SSH usable while it waits
+	after sshd networkmanager
+	before tinydm display-manager local
+}
+
+start() {
+	ebegin "Checking for a charger power-on"
+	/usr/libexec/ruan-charger
+	eend $?
+}

@@ -1,0 +1,52 @@
+#!/bin/sh
+# Start the modem and its helpers in order, then open the SIM.
+#
+# rmtfs runs read-only (-r): the modem reads its EFS from the real
+# modemst partitions, writes stay in RAM, so this system never changes
+# them. Both file servers must be up before the modem starts, or it
+# stalls in early init and its watchdog resets it.
+
+for r in /sys/class/remoteproc/*; do
+	[ "$(cat "$r/name")" = modem ] && R=$r
+done
+[ -n "$R" ] || exit 1
+
+# rmtfs finds the EFS partitions by label: early in boot udev may not
+# have made the links yet, and rmtfs only looks once
+for i in $(seq 1 30); do
+	[ -e /dev/disk/by-partlabel/modemst1 ] &&
+		[ -e /dev/disk/by-partlabel/modemst2 ] &&
+		[ -e /dev/disk/by-partlabel/fsg ] && break
+	sleep 1
+done
+echo 3f40000.ipa > /sys/bus/platform/drivers/ipa/bind 2>/dev/null
+tqftpserv -d >/var/log/tqftp.log 2>&1 &
+rmtfs -r -P -v >/var/log/rmtfs.log 2>&1 &
+sleep 3
+echo start > "$R/state"
+
+# The modem keeps the SIM closed until a client picks its USIM
+# application, which Android's RIL does. Watch for a card without an
+# open session (at boot, after a SIM swap or a modem restart) and open
+# the primary session on the slot that holds it.
+q() { qmicli -d qrtr://0 -p "$@" 2>/dev/null; }
+open_sim() {
+	s=$(q --uim-get-card-status) || return
+	case "$s" in *"Application type:  'usim"*) ;; *) return ;; esac
+	case "$s" in *"Primary GW:   session doesn't exist"*) ;; *) return ;; esac
+	set -- $(echo "$s" | awk '
+		/^Slot \[/ { gsub(/[^0-9]/, "", $2); slot = $2 }
+		/Application type:  .usim/ { want = 1 }
+		want && /Application ID:/ { getline; gsub(/[ \t]/, ""); print slot, $0; exit }')
+	[ -n "$2" ] || return
+	q --uim-change-provisioning-session="session-type=primary-gw-provisioning,activate=yes,slot=$1,aid=$2" || return
+	echo "$(date +%T) opened USIM in slot $1"
+	# ModemManager has marked the modem as without SIM: a short
+	# inhibit makes it probe the modem again
+	sleep 2
+	timeout 3 mmcli -m any --inhibit >/dev/null 2>&1
+}
+while :; do
+	[ "$(cat "$R/state")" = running ] && open_sim
+	sleep 10
+done

@@ -1,0 +1,51 @@
+#!/sbin/openrc-run
+description="ADSP sensor core: serve its configs and calibration"
+supervisor=supervise-daemon
+Q=/usr/share/qcom/sm7435/Xiaomi/ruan
+command=/usr/local/bin/hexagonrpcd
+command_args="-f /dev/fastrpc-adsp -d adsp -R $Q -s"
+output_log=/var/log/hexagonrpcd.log
+error_log=/var/log/hexagonrpcd.log
+
+depend() {
+	need ruan-dsp
+	before iio-sensor-proxy
+}
+
+start_pre() {
+	# The DSP sensor drivers and this tablet's calibration live on its own
+	# partitions; mount them read-only and never write to them.
+	mkdir -p /run/ruan/dsp /run/ruan/persist $Q/socinfo
+	mountpoint -q /run/ruan/dsp || mount -o ro /dev/disk/by-partlabel/dsp_a /run/ruan/dsp || return 1
+	if ! [ -d $Q/sensors/registry ]; then
+		mountpoint -q /run/ruan/persist || mount -o ro,noload /dev/disk/by-partlabel/persist /run/ruan/persist || return 1
+		cp -a /run/ruan/persist/sensors/registry/registry $Q/sensors/registry
+		cp /run/ruan/persist/sensors/registry/sns_reg_version $Q/sensors/
+		umount /run/ruan/persist
+	fi
+	ln -sfn /run/ruan/dsp $Q/dsp
+	# The sensor core saves its parsed registry back at boot; give it a
+	# writable copy (never the persist partition), or it retries for ~20 s.
+	P=/var/lib/ruan-sensors/persist
+	if ! [ -d $P/registry ]; then
+		mkdir -p $P
+		cp -a $Q/sensors/registry $P/registry
+		cp $Q/sensors/sns_reg_version $P/
+	fi
+	ln -sfn $P $Q/sensors/persist
+	for f in /sys/devices/soc0/*; do
+		[ -f "$f" ] && cat "$f" > $Q/socinfo/${f##*/} 2>/dev/null
+	done
+	# the ruan sensor configs only match the QRD board type
+	echo QRD > $Q/socinfo/hw_platform
+	echo 0 > $Q/socinfo/platform_subtype
+	echo 0 > $Q/socinfo/platform_subtype_id
+	echo 65536 > $Q/socinfo/platform_version
+	# Android values the configs are matched against
+	printf ruan > $Q/socinfo/hwname
+	printf "xiaomi n83 35 02 0a cphy nt36532 boe" > $Q/socinfo/lcd_name
+	# the ADSP registers its RPC channel a moment after it boots
+	i=0
+	while [ ! -e /dev/fastrpc-adsp ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
+	[ -e /dev/fastrpc-adsp ] || { eerror "no ADSP RPC device"; return 1; }
+}

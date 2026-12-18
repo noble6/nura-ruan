@@ -1,0 +1,33 @@
+#!/bin/sh
+# After a replug to a PC the gadget link often stays down until the USB
+# controller is reinitialised. Rebind it when a cable appears and the
+# gadget stays unconfigured, then rebind the UCSI driver so the Type-C
+# side picks up the new role switch (a stale one makes role changes fail).
+S=/run/ruan-usb-online
+P=/sys/class/power_supply/qcom-battmgr-usb/online
+U=/sys/class/udc/a600000.usb/state
+R=/sys/class/usb_role/a600000.usb-role-switch/role
+D=/sys/bus/platform/drivers/dwc3-qcom
+C=/sys/bus/auxiliary/drivers/ucsi_glink.pmic_glink_ucsi
+
+on=$(cat $P 2>/dev/null)
+last=$(cat $S 2>/dev/null)
+echo "$on" > $S
+[ "$on" = 1 ] && [ "$last" != 1 ] || exit 0
+
+sleep 3
+[ "$(cat $R 2>/dev/null)" = device ] || exit 0
+[ "$(cat $U 2>/dev/null)" = configured ] && exit 0
+logger -t ruan-usb "link did not come up, restarting the controller"
+# the gadget usb-signaller has bound (developer, file transfer, ...)
+G=$(grep -l a600000.usb /sys/kernel/config/usb_gadget/*/UDC 2>/dev/null | head -1)
+G=${G%/UDC}
+[ -n "$G" ] && echo "" > $G/UDC 2>/dev/null
+echo a600000.usb > $D/unbind
+sleep 1
+echo a600000.usb > $D/bind
+sleep 1
+[ -n "$G" ] && echo a600000.usb > $G/UDC
+echo pmic_glink.ucsi.0 > $C/unbind
+sleep 1
+echo pmic_glink.ucsi.0 > $C/bind

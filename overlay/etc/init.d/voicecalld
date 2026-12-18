@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# Voice call audio for AudioReach DSPs: runs the call graphs from a
+# device profile while ModemManager has a call up.
+
+name="voicecalld"
+description="Voice call audio path"
+command="/usr/bin/python3"
+command_args="-u /usr/local/bin/voicecalld ${VOICECALLD_PROFILE:-/usr/local/share/voicecall/profile} --daemon"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/voicecalld.log"
+error_log="/var/log/voicecalld.log"
+export VOICECALL_PULSE_USER="${VOICECALL_PULSE_USER:-user}"
+
+depend() {
+	need dbus
+	after modemmanager
+}
+
+start_pre() {
+	[ -e /dev/q6apm-raw ] || { eerror "/dev/q6apm-raw missing (kernel without SND_SOC_QDSP6_APM_RAW)"; return 1; }
+}

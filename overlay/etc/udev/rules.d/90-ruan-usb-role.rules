@@ -1,0 +1,2 @@
+SUBSYSTEM=="usb_role", ACTION=="change", RUN+="/usr/bin/setsid -f /usr/libexec/ruan-usb-role"
+SUBSYSTEM=="typec", ACTION=="add|change", RUN+="/usr/bin/setsid -f /usr/libexec/ruan-usb-role"

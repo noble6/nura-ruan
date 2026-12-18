@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+# Software ISP tuning for the Redmi Pad Pro cameras. Not calibrated: a
+# moderate colour correction to undo the colour filter crosstalk (the
+# uncalibrated output looks washed out). Each row sums to 1, so neutral
+# greys stay neutral.
+version: 1
+algorithms:
+  - BlackLevel:
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2850
+          ccm: [  1.55, -0.40, -0.15,
+                 -0.30,  1.55, -0.25,
+                 -0.05, -0.55,  1.60 ]
+        - ct: 6500
+          ccm: [  1.55, -0.40, -0.15,
+                 -0.30,  1.55, -0.25,
+                 -0.05, -0.55,  1.60 ]
+  - Adjust:
+      contrast: 1.2
+      saturation: 1.25
+      sharpen: 0.8
+      denoise: 0.012
+      denoiseMax: 0.15
+  - Agc:
+      maxDigitalGain: 4.0
+...

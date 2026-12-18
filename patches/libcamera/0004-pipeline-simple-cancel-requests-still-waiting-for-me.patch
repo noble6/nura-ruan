@@ -1,0 +1,63 @@
+From 3011ae00a3160a4d2b8bdf54d4dc23b6990faaf6 Mon Sep 17 00:00:00 2001
+From: noble6 <ruanproject01@gmail.com>
+Date: Thu, 17 Dec 2026 22:24:05 +0530
+Subject: [PATCH 04/12] pipeline: simple: cancel requests still waiting for
+ metadata at stop
+
+A request whose buffers have completed but whose IPA metadata has not
+arrived yet is no longer in the conversion queue. stopDevice() dropped
+its frame info without completing it, so it stayed queued and the next
+stop() failed the queuedRequests_.empty() assertion, for instance when
+switching cameras.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 8dbec1e..ee41566 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -208,6 +208,7 @@ public:
+ 	void create(Request *request, bool metadataRequested);
+ 	void destroy(uint32_t frame);
+ 	void clear();
++	std::vector<Request *> pendingRequests() const;
+ 
+ 	SimpleFrameInfo *find(uint32_t frame);
+ 
+@@ -232,6 +233,18 @@ void SimpleFrames::clear()
+ 	frameInfo_.clear();
+ }
+ 
++std::vector<Request *> SimpleFrames::pendingRequests() const
++{
++	std::vector<Request *> requests;
++
++	for (const auto &[frame, info] : frameInfo_) {
++		if (info.request->status() == Request::RequestPending)
++			requests.push_back(info.request);
++	}
++
++	return requests;
++}
++
+ SimpleFrameInfo *SimpleFrames::find(uint32_t frame)
+ {
+ 	auto info = frameInfo_.find(frame);
+@@ -1785,8 +1798,15 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+-	data->frameInfo_.clear();
+ 	data->clearIncompleteRequests();
++	/*
++	 * Requests whose buffers are done but which still wait for the IPA
++	 * metadata are not in the conversion queue. Cancel them too, or they
++	 * stay queued and the next stop() asserts.
++	 */
++	for (Request *request : data->frameInfo_.pendingRequests())
++		cancelRequest(request);
++	data->frameInfo_.clear();
+ 	data->conversionBuffers_.clear();
+ 
+ 	releasePipeline(data);

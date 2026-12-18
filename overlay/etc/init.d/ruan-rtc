@@ -1,0 +1,43 @@
+#!/sbin/openrc-run
+
+description="Keep wall time across boots on the read-only PMIC RTC"
+
+# The PM8xxx RTC keeps counting while the tablet is off but Linux cannot
+# set it, so it reads days since some reset. Store the offset between the
+# RTC and real time (as Android does) and add it back at boot.
+
+F=/var/lib/ruan/rtc-offset
+RTC=/sys/class/rtc/rtc0/since_epoch
+
+depend() {
+	need localmount
+	after hwclock
+	before chronyd ntpd logger
+}
+
+save() {
+	r=$(cat $RTC 2>/dev/null) || return 0
+	n=$(date +%s)
+	# only trust a time that has been synced at least once
+	[ "$n" -gt 1700000000 ] || return 0
+	mkdir -p ${F%/*}
+	echo $((n - r)) > $F.new && mv $F.new $F
+}
+
+start() {
+	ebegin "Restoring wall time from the RTC"
+	if [ -r $F ] && r=$(cat $RTC 2>/dev/null); then
+		date -s @$((r + $(cat $F))) >/dev/null
+	fi
+	# refresh the offset once network time has had a chance to sync
+	( while sleep 900; do save; done ) </dev/null >/dev/null 2>&1 &
+	echo $! > /run/ruan-rtc.pid
+	eend 0
+}
+
+stop() {
+	ebegin "Saving the RTC offset"
+	[ -r /run/ruan-rtc.pid ] && kill $(cat /run/ruan-rtc.pid) 2>/dev/null
+	save
+	eend 0
+}

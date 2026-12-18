@@ -1,0 +1,6 @@
+# Sensors live on the ADSP sensor core (SSC); iio-sensor-proxy reaches them
+# through libssc once hexagonrpcd serves the sensor configs.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-light ssc-proximity ssc-compass"
+# The accelerometer sits rotated 180 degrees: held upright with the USB port
+# down it read as bottom-up and the screen turned upside down
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"

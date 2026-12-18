@@ -1,0 +1,15 @@
+{
+    "KPackageStructure": "KPackage/GenericQML",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "noble6"
+            }
+        ],
+        "Description": "Share the tablet's files with a computer over USB (MTP)",
+        "Icon": "phone-symbolic",
+        "Id": "org.nura.quicksetting.filetransfer",
+        "License": "GPL",
+        "Name": "File transfer"
+    }
+}

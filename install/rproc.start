@@ -1,0 +1,11 @@
+#!/bin/sh
+# Start the DSPs and Wi-Fi now that their firmware is reachable
+for r in /sys/class/remoteproc/remoteproc*; do
+	[ "$(cat $r/name)" = wpss ] && continue  # ath11k boots it
+	case "$(cat $r/name)" in *mpss*|*modem*) continue;; esac  # rmtfs boots it
+	[ "$(cat $r/state)" = offline ] && echo start > $r/state
+done
+# ath11k gave up at early boot without firmware; probe it again
+w=17210040.wifi
+[ -e /sys/bus/platform/drivers/ath11k/$w ] || echo $w > /sys/bus/platform/drivers/ath11k/bind 2>/dev/null
+exit 0

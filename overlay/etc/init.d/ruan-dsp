@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+description="Start the DSPs and Wi-Fi once their firmware is reachable"
+
+depend() {
+	after udev localmount
+	before ruan-sensors iio-sensor-proxy networkmanager
+}
+
+start() {
+	ebegin "Starting the DSPs"
+	for r in /sys/class/remoteproc/remoteproc*; do
+		n=$(cat $r/name)
+		case "$n" in
+		wpss) continue ;;		# ath11k boots it
+		*mpss*|*modem*) continue ;;	# rmtfs boots it
+		esac
+		[ "$(cat $r/state)" = offline ] && echo start > $r/state
+	done
+	# ath11k gave up at early boot without firmware; probe it again
+	w=17210040.wifi
+	[ -e /sys/bus/platform/drivers/ath11k/$w ] ||
+		echo $w > /sys/bus/platform/drivers/ath11k/bind 2>/dev/null
+	eend 0
+}
