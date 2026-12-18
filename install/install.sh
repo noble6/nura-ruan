@@ -37,8 +37,6 @@ echo "Nura boots its own kernel image; skip the mkinitfs apk trigger" > $R/in-pm
 ln -sf /usr/share/zoneinfo/Asia/Kolkata $R/etc/localtime
 echo Asia/Kolkata > $R/etc/timezone
 
-# Shell on the USB serial port, as in the test initramfs
-echo 'ttyGS0::respawn:/sbin/getty -n -l /bin/sh 115200 ttyGS0' >> etc/inittab
 echo ruan > etc/hostname
 # Phone-style numeric password, as postmarketOS uses by default
 chroot $R /bin/sh -c 'adduser -D -s /bin/sh user && echo user:147147 | chpasswd

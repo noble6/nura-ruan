@@ -16,9 +16,22 @@ start() {
 	[ -d $G ] || return 0
 	ebegin "Handing the USB port to usb-signaller"
 	echo "" > $G/UDC 2>/dev/null
+	# Removing the serial function waits until its port is closed: end
+	# any early boot shell still sitting on it
+	for p in /proc/[0-9]*; do
+		for f in $p/fd/*; do
+			case "$(readlink $f 2>/dev/null)" in
+			/dev/ttyGS*) kill -9 ${p#/proc/} 2>/dev/null; break ;;
+			esac
+		done
+	done
 	rm -f $G/configs/c.1/ncm.usb0 $G/configs/c.1/acm.usb0
+	# never hold up the boot if the removal still blocks
 	rmdir $G/configs/c.1/strings/0x409 $G/configs/c.1 \
 	      $G/functions/ncm.usb0 $G/functions/acm.usb0 \
-	      $G/strings/0x409 $G 2>/dev/null
+	      $G/strings/0x409 $G 2>/dev/null &
+	i=0
+	while [ -d $G ] && [ $i -lt 10 ]; do sleep 0.5; i=$((i+1)); done
+	[ -d $G ] && ewarn "early boot gadget still busy, continuing"
 	eend 0
 }
